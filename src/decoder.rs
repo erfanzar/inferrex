@@ -234,6 +234,26 @@ impl Decoder<'_> {
         }
     }
 
+    pub(crate) fn propose_mtp_batch(
+        rows: &mut [(&mut Self, u32, usize)],
+    ) -> Vec<Result<Vec<u32>, String>> {
+        let Some((first, _, _)) = rows.first() else { return Vec::new() };
+        let c = first.checkpoint;
+        if rows.len() == 1
+            || !rows.iter().all(|(d, _, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Mistral5(_)))
+        {
+            return rows.iter_mut().map(|(d, a, cap)| d.propose_mtp(*a, *cap)).collect();
+        }
+        let mut m5_rows: Vec<(&mut crate::mistral5::Mistral5, u32, usize)> = rows
+            .iter_mut()
+            .map(|(d, a, cap)| {
+                let State::Mistral5(s) = &mut d.state else { unreachable!() };
+                (s, *a, *cap)
+            })
+            .collect();
+        crate::mistral5::Mistral5::propose_mtp_batch(c, &mut m5_rows)
+    }
+
     // All chunks in one call are verification windows from the same model.
     // Snapshot only mutable histories; weights and the expert cache stay shared.
     // Report submitted drafts and inputs actually replayed, not just rejected tokens.

@@ -1211,7 +1211,7 @@ fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
         ("seq-4", (0..6).map(|i| (i * 17 + 23) % 128).collect(), 9),
     ];
 
-    for (label, vocab, q8_embed) in [("f32-embed", 128usize, false)] {
+    for (label, vocab, q8_embed) in [("f32-embed", 128usize, false), ("q8-embed-chain", 256usize, true)] {
         let f = build_batched_m5_fixture(vocab, q8_embed);
         let mut gpu_ckpt = f.open().unwrap();
         gpu_ckpt.set_shared_cache_bytes(256 << 20);

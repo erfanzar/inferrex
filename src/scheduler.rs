@@ -711,7 +711,11 @@ impl<'a> Scheduler<'a> {
             let target_ms = target_start.and_then(|t| {
                 (misses_delta == 0).then(|| t.elapsed().as_secs_f32() * 1000.0)
             });
-            for (i, chunk) in (first..last).zip(chunks) {
+            let group_len = last - first;
+            let batch_mtp = self.builtin_mtp && group_len > 1;
+            let mut row_drafts: Vec<Vec<i32>> = if batch_mtp { vec![Vec::new(); group_len] } else { Vec::new() };
+            let mut mtp_pending: Vec<(usize, u64, u32, usize)> = Vec::new();
+            for (slot, (i, chunk)) in (first..last).zip(chunks).enumerate() {
                 let handle = plan.handles[i];
                 let result = match chunk {
                     Ok((decoder, chunk_tokens)) => outputs.next().ok_or("missing decoder row")?.map(|row| (decoder, chunk_tokens, row)),
@@ -794,15 +798,8 @@ impl<'a> Scheduler<'a> {
                                 .min(remaining.saturating_sub(ids.len() + 1))
                                 .min(decoder.context_limit().saturating_sub(sequence.computed + 1));
                             if cap > 0 && !sampled[start..].iter().any(|id| self.stop_ids.contains(id)) {
-                                let proposed: Vec<i32> = if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
+                                if self.builtin_mtp && batch_mtp {
                                     let anchor = *ids.last().expect("nonempty ids");
-                                    df.propose(session, self.checkpoint, &self.head, anchor, cap)?
-                                        .into_iter().map(|id| id as i32).collect()
-                                } else if self.builtin_mtp {
-                                    let anchor = *ids.last().expect("nonempty ids");
-                                    // Dynamically match MTP draft depth to the acceptance regime so
-                                    // moderate-acceptance realistic text saves lm_head + verify bandwidth
-                                    // (depth 2) while high-acceptance code uses full depth 3+.
                                     let eff_cap = if sequence.mtp_acc_ewma < 0.40 {
                                         cap.min(1)
                                     } else if sequence.mtp_acc_ewma < 1.55 {
@@ -810,15 +807,34 @@ impl<'a> Scheduler<'a> {
                                     } else {
                                         cap
                                     };
-                                    decoder.propose_mtp(anchor, eff_cap)?
-                                        .into_iter().map(|id| id as i32).collect()
-                                } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
-                                    let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
-                                    lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    mtp_pending.push((slot, handle, anchor, eff_cap));
                                 } else {
-                                    lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
-                                };
-                                drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                    let proposed: Vec<i32> = if let (Some(df), Some(session)) = (self.dflash, &mut sequence.dflash) {
+                                        let anchor = *ids.last().expect("nonempty ids");
+                                        df.propose(session, self.checkpoint, &self.head, anchor, cap)?
+                                            .into_iter().map(|id| id as i32).collect()
+                                    } else if self.builtin_mtp {
+                                        let anchor = *ids.last().expect("nonempty ids");
+                                        // Dynamically match MTP draft depth to the acceptance regime so
+                                        // moderate-acceptance realistic text saves lm_head + verify bandwidth
+                                        // (depth 2) while high-acceptance code uses full depth 3+.
+                                        let eff_cap = if sequence.mtp_acc_ewma < 0.40 {
+                                            cap.min(1)
+                                        } else if sequence.mtp_acc_ewma < 1.55 {
+                                            cap.min(2)
+                                        } else {
+                                            cap
+                                        };
+                                        decoder.propose_mtp(anchor, eff_cap)?
+                                            .into_iter().map(|id| id as i32).collect()
+                                    } else if sequence.prefix_offset > 0 && !sequence.fed_tokens.is_empty() {
+                                        let full: Vec<i32> = sequence.fed_tokens.iter().map(|&t| t as i32).collect();
+                                        lookahead::propose(&full, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    } else {
+                                        lookahead::propose(&req.tokens, &sampled[start..], cap, self.vocab, self.digits.as_ref())
+                                    };
+                                    drafts.extend(proposed.into_iter().take_while(|id| !self.stop_ids.contains(id)));
+                                }
                             }
                         }
                         sequence.decoder = Some(decoder);
@@ -833,7 +849,53 @@ impl<'a> Scheduler<'a> {
                 }
                 offsets.push(i32::try_from(sampled.len()).map_err(|_| "sample offsets exceed i32::MAX")?);
                 accepted.push(matches);
-                draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                if !batch_mtp {
+                    draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                }
+            }
+            if batch_mtp {
+                if !mtp_pending.is_empty() {
+                    let mut taken: Vec<(usize, u64, Decoder, u32, usize)> = Vec::with_capacity(mtp_pending.len());
+                    for (slot, handle, anchor, eff_cap) in mtp_pending {
+                        let dec = self.sequences.get_mut(&handle)
+                            .and_then(|seq| seq.decoder.take())
+                            .ok_or("scheduled decoder disappeared before batched MTP")?;
+                        taken.push((slot, handle, dec, anchor, eff_cap));
+                    }
+                    let batch_res = {
+                        let mut batch_refs: Vec<(&mut Decoder, u32, usize)> = taken
+                            .iter_mut()
+                            .map(|(_, _, dec, anchor, cap)| (dec, *anchor, *cap))
+                            .collect();
+                        Decoder::propose_mtp_batch(&mut batch_refs)
+                    };
+                    let mut first_err: Option<String> = None;
+                    for ((slot, handle, dec, _, _), res) in taken.into_iter().zip(batch_res) {
+                        if let Some(seq) = self.sequences.get_mut(&handle) {
+                            seq.decoder = Some(dec);
+                        }
+                        match res {
+                            Ok(toks) => {
+                                row_drafts[slot] = toks.into_iter()
+                                    .map(|id| id as i32)
+                                    .take_while(|id| !self.stop_ids.contains(id))
+                                    .collect();
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
+                }
+                for row in row_drafts {
+                    drafts.extend(row);
+                    draft_offsets.push(i32::try_from(drafts.len()).map_err(|_| "draft offsets exceed i32::MAX")?);
+                }
             }
             first = last;
         }

@@ -300,6 +300,76 @@ impl Mistral5 {
         }
     }
 
+    pub(crate) fn propose_mtp_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, u32, usize)],
+    ) -> Vec<Result<Vec<u32>, String>> {
+        if rows.len() <= 1 || std::env::var_os("EMLX_M5_NO_MTP_CHAIN").is_some() {
+            return rows.iter_mut().map(|(m, anchor, cap)| m.propose_mtp(c, *anchor, *cap)).collect();
+        }
+        let cfg = rows[0].0.cfg.clone();
+        let mmap_embed = match c.q8_affine_mmap_ptrs("language_model.model.embed_tokens") {
+            Ok(Some((ptrs, vocab, cols))) if cols == cfg.hidden => Some((ptrs, vocab)),
+            Ok(_) => None,
+            Err(e) => return (0..rows.len()).map(|_| Err(e.clone())).collect(),
+        };
+        let Some((embed_ptrs, embed_vocab)) = mmap_embed else {
+            return rows.iter_mut().map(|(m, anchor, cap)| m.propose_mtp(c, *anchor, *cap)).collect();
+        };
+        let mut results = Vec::with_capacity(rows.len());
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Prepare each candidate sequence's pending tokens and pack up to 8 sequences
+            // whose combined step-0 tokens fit within M5_BATCH_TOKENS (16).
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, _, cap) in rem.iter() {
+                if *cap == 0 || *cap > 8 {
+                    break;
+                }
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                let Some(mtp) = gpu.mtp.as_ref() else { break };
+                if !mtp.active || mtp.last_target_h.is_none() {
+                    break;
+                }
+                let est = if mtp.pending_tokens.len() >= 2 { 1 } else { mtp.pending_tokens.len() + 1 };
+                if take > 0 && (take >= 8 || tok_sum + est > M5_BATCH_TOKENS) {
+                    break;
+                }
+                take += 1;
+                tok_sum += est;
+            }
+            if take <= 1 {
+                let (first, rest) = rem.split_first_mut().unwrap();
+                results.push(first.0.propose_mtp(c, first.1, first.2));
+                rem = rest;
+                continue;
+            }
+            let (chunk, rest) = rem.split_at_mut(take);
+            let mut gpus: Vec<(&mut GpuMistral5, u32, usize)> = chunk
+                .iter_mut()
+                .map(|(m, anchor, cap)| {
+                    let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                    (gpu.as_mut(), *anchor, *cap)
+                })
+                .collect();
+            match GpuMistral5::propose_mtp_batch(c, &cfg, &mut gpus, embed_ptrs, embed_vocab) {
+                Ok(batch_drafts) => {
+                    for d in batch_drafts {
+                        results.push(Ok(d));
+                    }
+                }
+                Err(err) => {
+                    for _ in 0..take {
+                        results.push(Err(err.clone()));
+                    }
+                }
+            }
+            rem = rest;
+        }
+        results
+    }
+
     pub(crate) fn verify_greedy_mtp(
         &mut self,
         c: &Checkpoint,
@@ -708,6 +778,15 @@ struct M5SeqSpan {
     pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct M5MtpSeqSpan {
+    tok_off: u32,
+    tok_len: u32,
+    base_pos: u32,
+    num_steps: u32,
+}
+
 unsafe extern "C" {
     fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
     fn emlx_pool_recycle(pool_handle: *mut c_void, memory: *mut c_void);
@@ -773,6 +852,26 @@ unsafe extern "C" {
         h_in: *const f32,
         step0_count: usize,
         num_steps: usize,
+        slabs: *const *mut c_void,
+        slab_count: usize,
+        step_status_out: *mut u32,
+        step_ids_out: *mut u32,
+        draft_tokens_out: *mut u32,
+        resume_h_out: *mut f32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+    fn emlx_mistral5_mtp_chain_batch(
+        handle: *mut c_void,
+        m: *const M5MtpDesc,
+        seqs: *const M5MtpSeqSpan,
+        seq_count: usize,
+        seq_kv_bufs: *mut *mut c_void,
+        seq_idx_k_bufs: *mut *mut c_void,
+        emb_in: *const f32,
+        h_in: *const f32,
+        step0_count: usize,
+        max_steps: usize,
         slabs: *const *mut c_void,
         slab_count: usize,
         step_status_out: *mut u32,
@@ -3169,6 +3268,344 @@ impl GpuMistral5 {
                     cur_h.clear();
                     cur_h.extend_from_slice(&resume_h);
                     cur_base = next_tent_pos;
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(drafts)
+    }
+
+    fn propose_mtp_batch(
+        c: &Checkpoint,
+        cfg: &Config,
+        rows: &mut [(&mut Self, u32, usize)],
+        embed_ptrs: [(*mut c_void, usize); 3],
+        embed_vocab: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let seq_count = rows.len();
+        if seq_count == 0 {
+            return Ok(Vec::new());
+        }
+        let hidden = cfg.hidden;
+        let top_k = cfg.top_k;
+        let gpu = c.gpu()?;
+        let empty_bytes = MAX_RESIDENT_EXPERTS * 2 * std::mem::size_of::<u64>();
+
+        // 1. Flush each sequence's excess pending prefix and collect its step-0 tokens + hiddens.
+        let mut cur_toks: Vec<Vec<u32>> = Vec::with_capacity(seq_count);
+        let mut cur_h: Vec<Vec<f32>> = Vec::with_capacity(seq_count);
+        let mut cur_base: Vec<usize> = Vec::with_capacity(seq_count);
+        let mut target_drafts: Vec<usize> = Vec::with_capacity(seq_count);
+        let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(seq_count);
+        let mut committed_step0 = vec![false; seq_count];
+
+        for (seq_gpu, anchor, max_drafts) in rows.iter_mut() {
+            if seq_gpu.mtp.as_ref().is_some_and(|m| m.pending_tokens.len() >= 2) {
+                seq_gpu.flush_mtp_pending(c, cfg, 0)?;
+            }
+            if let Some(m) = &mut seq_gpu.mtp {
+                if let Some(prev_h) = m.last_target_h.take() {
+                    m.pending_tokens.push(*anchor);
+                    m.pending_hiddens.extend_from_slice(&prev_h);
+                }
+            }
+            let step_cap = seq_gpu.max_tile.min(M5_BATCH_TOKENS).max(1);
+            seq_gpu.flush_mtp_pending(c, cfg, step_cap)?;
+            let m = seq_gpu.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
+            cur_toks.push(std::mem::take(&mut m.pending_tokens));
+            cur_h.push(std::mem::take(&mut m.pending_hiddens));
+            cur_base.push(m.committed_pos);
+            target_drafts.push(*max_drafts);
+            drafts.push(Vec::with_capacity(*max_drafts));
+        }
+
+        let embed_id = rows[0].0.embed_id;
+        let idx_heads = rows[0].0.idx_heads;
+        let idx_dim = rows[0].0.idx_dim;
+        let moe_inter = rows[0].0.moe_inter;
+        let lm_head_id = rows[0].0.lm_head_id.ok_or("Mistral 5 MTP requires packed lm_head")?;
+        let lm_head_proj = NativeProjection::matrix(
+            &c.projection_matrix_by_id(lm_head_id, "language_model.lm_head")?,
+        )?;
+
+        let mut emb_concat = Vec::new();
+        let mut h_concat = Vec::new();
+        let mut row_scratch = Vec::with_capacity(hidden);
+        let mut ids_scratch = Vec::new();
+        let mut next_tent_pos = cur_base.clone();
+
+        loop {
+            let max_steps = (0..seq_count)
+                .map(|s| target_drafts[s].saturating_sub(drafts[s].len()))
+                .max()
+                .unwrap_or(0);
+            if max_steps == 0 {
+                break;
+            }
+            // Active sequences still needing drafts in this pass (preserve original indices).
+            let active_idx: Vec<usize> = (0..seq_count)
+                .filter(|&s| drafts[s].len() < target_drafts[s])
+                .collect();
+            let active_n = active_idx.len();
+
+            // Build concatenated step-0 emb_in, h_in, and M5MtpSeqSpan table.
+            emb_concat.clear();
+            h_concat.clear();
+            let mut spans = Vec::with_capacity(active_n);
+            let mut step0_count = 0usize;
+            for &s in &active_idx {
+                let tlen = cur_toks[s].len();
+                let rem_steps = target_drafts[s] - drafts[s].len();
+                spans.push(M5MtpSeqSpan {
+                    tok_off: step0_count as u32,
+                    tok_len: tlen as u32,
+                    base_pos: cur_base[s] as u32,
+                    num_steps: rem_steps as u32,
+                });
+                for &tok in &cur_toks[s] {
+                    row_scratch.clear();
+                    let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut row_scratch)?;
+                    if n != hidden {
+                        return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                    }
+                    emb_concat.extend_from_slice(&row_scratch);
+                }
+                h_concat.extend_from_slice(&cur_h[s]);
+                step0_count += tlen;
+            }
+
+            let total_slots = (step0_count + (max_steps - 1) * active_n) * top_k;
+            ids_scratch.resize(total_slots, 0);
+            let mut step_status = vec![0u32; max_steps];
+            let mut draft_out = vec![0u32; active_n * max_steps];
+            let mut resume_h = vec![0.0f32; active_n * hidden];
+
+            // Sync shared MTP expert table on lead sequence (all sequences share the same switch names).
+            let (slabs, desc) = {
+                let lead = rows[active_idx[0]].0.mtp.as_mut().ok_or("Mistral 5 MTP unavailable")?;
+                let slabs = {
+                    let Some(cache) = c.slab_expert_cache() else {
+                        return Err("Mistral 5 MTP requires an active slabbed expert cache (>= 64 MiB)".into());
+                    };
+                    let cid = cache.id();
+                    let slabs = cache.slab_handles().to_vec();
+                    let cur_gen = [
+                        cache.key_generation(&lead.experts.switch_names[0]),
+                        cache.key_generation(&lead.experts.switch_names[1]),
+                    ];
+                    if lead.experts.cached_cid != cid || lead.experts.cached_gen != cur_gen {
+                        let mut addrs = [[0u64; 2]; MAX_RESIDENT_EXPERTS];
+                        if let (Some(t0), Some(t1)) = (
+                            cache.ready_addrs(&lead.experts.switch_names[0]),
+                            cache.ready_addrs(&lead.experts.switch_names[1]),
+                        ) {
+                            for id in 0..MAX_RESIDENT_EXPERTS {
+                                let (a0, l0) = t0[id];
+                                let (a1, l1) = t1[id];
+                                if a0 != 0 && a1 != 0 && l0 == lead.experts.plane_bytes && l1 == lead.experts.plane_bytes {
+                                    addrs[id] = [a0, a1];
+                                }
+                            }
+                        }
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(addrs.as_ptr().cast::<u8>(), empty_bytes)
+                        };
+                        lead.experts.table_buf = gpu
+                            .pack(empty_bytes / 4, raw, None, empty_bytes + 256)
+                            .ok_or("failed to allocate Mistral 5 MTP expert table buffer")?;
+                        lead.experts.cached_cid = cid;
+                        lead.experts.cached_gen = cur_gen;
+                    }
+                    slabs
+                };
+
+                let eagle_linear = NativeProjection::matrix(&c.projection_matrix_by_id(lead.eagle_linear_id.0, &lead.eagle_linear_id.1)?)?;
+                let qkv_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.qkv_id.0, &lead.qkv_id.1)?)?;
+                let o_proj = NativeProjection::matrix(&c.projection_matrix_by_id(lead.o_id.0, &lead.o_id.1)?)?;
+                let idx_wq_b = match &lead.idx_wq_b_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wk = match &lead.idx_wk_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let idx_wproj = match &lead.idx_wproj_id {
+                    Some((id, name)) => NativeProjection::matrix(&c.projection_matrix_by_id(*id, name)?)?,
+                    None => NativeProjection::zeroed(),
+                };
+                let moe_gate = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_gate_id.0, &lead.moe_gate_id.1)?)?;
+                let moe_down = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_down_id.0, &lead.moe_down_id.1)?)?;
+                let moe_up = NativeProjection::matrix(&c.projection_matrix_by_id(lead.moe_up_id.0, &lead.moe_up_id.1)?)?;
+                let shared_w1 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w1_id.0, &lead.shared_w1_id.1)?)?;
+                let shared_w2 = NativeProjection::matrix(&c.projection_matrix_by_id(lead.shared_w2_id.0, &lead.shared_w2_id.1)?)?;
+
+                let desc = M5MtpDesc {
+                    hidden: hidden as u32,
+                    heads: cfg.heads as u32,
+                    dim: cfg.dim as u32,
+                    idx_heads: idx_heads as u32,
+                    idx_dim: idx_dim as u32,
+                    idx_topk: cfg.index_topk as u32,
+                    has_indexer: u32::from(lead.has_indexer),
+                    eps: cfg.eps,
+                    idx_eps: cfg.idx_eps,
+                    clamp_scale: cfg.clamp,
+                    routed_scale: cfg.scale,
+                    experts: cfg.experts as u32,
+                    top_k: top_k as u32,
+                    latent: cfg.latent as u32,
+                    moe_inter: moe_inter as u32,
+                    base_pos: 0,
+                    kv_fp16: u32::from(c.kv_fp16()),
+                    do_greedy: 1,
+                    aux_buf: lead.aux_buf.handle.as_ptr(),
+                    kv_buf: ptr::null_mut(),
+                    idx_k_buf: ptr::null_mut(),
+                    norm_e_off: lead.norm_e_off,
+                    norm_h_off: lead.norm_h_off,
+                    input_norm_off: lead.input_norm_off,
+                    shortcut_norm_off: lead.shortcut_norm_off,
+                    post_norm_off: lead.post_norm_off,
+                    routed_norm_off: lead.routed_norm_off,
+                    out_norm_off: lead.out_norm_off,
+                    router_bias_off: lead.router_bias_off,
+                    idx_qnorm_w_off: lead.idx_qnorm_w_off,
+                    idx_qnorm_b_off: lead.idx_qnorm_b_off,
+                    idx_knorm_w_off: lead.idx_knorm_w_off,
+                    idx_knorm_b_off: lead.idx_knorm_b_off,
+                    eagle_linear,
+                    qkv_proj,
+                    o_proj,
+                    idx_wq_b,
+                    idx_wk,
+                    idx_wproj,
+                    moe_gate,
+                    moe_down,
+                    moe_up,
+                    shared_w1,
+                    shared_w2,
+                    lm_head: lm_head_proj,
+                    expert_table_buf: lead.experts.table_buf.handle.as_ptr(),
+                    embed_w_buf: embed_ptrs[0].0,
+                    embed_w_off: embed_ptrs[0].1,
+                    embed_s_buf: embed_ptrs[1].0,
+                    embed_s_off: embed_ptrs[1].1,
+                    embed_b_buf: embed_ptrs[2].0,
+                    embed_b_off: embed_ptrs[2].1,
+                    embed_vocab: embed_vocab as u32,
+                    embed_pad: 0,
+                };
+                (slabs, desc)
+            };
+
+            let mut seq_kv_bufs: Vec<*mut c_void> = Vec::with_capacity(active_n);
+            let mut seq_idx_k_bufs: Vec<*mut c_void> = Vec::with_capacity(active_n);
+            for &s in &active_idx {
+                let m = rows[s].0.mtp.as_ref().ok_or("Mistral 5 MTP unavailable")?;
+                seq_kv_bufs.push(m.kv_buf);
+                seq_idx_k_bufs.push(m.idx_k_buf);
+            }
+
+            let mut error = [0u8; 4096];
+            let ok = unsafe {
+                emlx_mistral5_mtp_chain_batch(
+                    gpu.handle_ptr(),
+                    &desc,
+                    spans.as_ptr(),
+                    active_n,
+                    seq_kv_bufs.as_mut_ptr(),
+                    seq_idx_k_bufs.as_mut_ptr(),
+                    emb_concat.as_ptr(),
+                    h_concat.as_ptr(),
+                    step0_count,
+                    max_steps,
+                    slabs.as_ptr(),
+                    slabs.len(),
+                    step_status.as_mut_ptr(),
+                    ids_scratch.as_mut_ptr(),
+                    draft_out.as_mut_ptr(),
+                    resume_h.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            for (ai, &s) in active_idx.iter().enumerate() {
+                if let Some(m) = rows[s].0.mtp.as_mut() {
+                    m.kv_buf = seq_kv_bufs[ai];
+                    m.idx_k_buf = seq_idx_k_bufs[ai];
+                }
+            }
+            if !ok {
+                return Err(metal_error(&error));
+            }
+
+            let switch_names = rows[active_idx[0]].0.mtp.as_ref().unwrap().experts.switch_names.clone();
+            let plane_bytes = rows[active_idx[0]].0.mtp.as_ref().unwrap().experts.plane_bytes;
+            let mut missed_step: Option<(usize, usize, usize)> = None;
+            for step in 0..max_steps {
+                let st = step_status[step];
+                let s_off = if step == 0 { 0 } else { (step0_count + (step - 1) * active_n) * top_k };
+                let s_len = if step == 0 { step0_count * top_k } else { active_n * top_k };
+                if (st & 4) != 0 {
+                    return Err("non-finite Mistral 5 batched MTP router logits".into());
+                }
+                if (st & 1) != 0 {
+                    missed_step = Some((step, s_off, s_len));
+                    break;
+                }
+                if (st & 2) != 0 {
+                    break;
+                }
+                c.touch_experts_2(&switch_names, &ids_scratch[s_off..s_off + s_len])?;
+                for (ai, &s) in active_idx.iter().enumerate() {
+                    if step < spans[ai].num_steps as usize {
+                        if !committed_step0[s] {
+                            let m = rows[s].0.mtp.as_mut().unwrap();
+                            m.committed_pos += spans[ai].tok_len as usize;
+                            committed_step0[s] = true;
+                            next_tent_pos[s] = m.committed_pos;
+                        } else {
+                            next_tent_pos[s] += 1;
+                        }
+                        drafts[s].push(draft_out[ai * max_steps + step]);
+                    }
+                }
+            }
+
+            if let Some((ms, s_off, s_len)) = missed_step {
+                let mut seen = [0u64; 8];
+                let mut unique = Vec::with_capacity(s_len);
+                for &id in &ids_scratch[s_off..s_off + s_len] {
+                    let idx = id as usize;
+                    if idx >= cfg.experts {
+                        return Err(format!("invalid Mistral 5 batched MTP expert id {id}"));
+                    }
+                    let word = &mut seen[idx >> 6];
+                    let bit = 1u64 << (idx & 63);
+                    if (*word & bit) == 0 {
+                        *word |= bit;
+                        unique.push(id);
+                    }
+                }
+                let loaded = c.ensure_mxfp4_experts_resident_2(&switch_names, &unique, plane_bytes)?;
+                if !loaded {
+                    return Err(format!(
+                        "Mistral 5 expert cache too small to hold {} batched MTP MXFP4 experts",
+                        unique.len()
+                    ));
+                }
+                if ms > 0 {
+                    for (ai, &s) in active_idx.iter().enumerate() {
+                        if drafts[s].len() < target_drafts[s] {
+                            cur_toks[s].clear();
+                            cur_toks[s].push(*drafts[s].last().ok_or("missing prior batched MTP draft token")?);
+                            cur_h[s].clear();
+                            cur_h[s].extend_from_slice(&resume_h[ai * hidden..(ai + 1) * hidden]);
+                            cur_base[s] = next_tent_pos[s];
+                        }
+                    }
                 }
                 continue;
             }
