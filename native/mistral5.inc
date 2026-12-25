@@ -228,6 +228,16 @@ typedef struct {
     float scale, clamp_scale;
 } M5MoeShape;
 
+// Per-sequence span metadata for cross-request batched Mistral 5 decode/verification.
+typedef struct {
+    uint32_t tok_off;
+    uint32_t tok_len;
+    uint32_t base_pos;
+    uint32_t record_gdp_snaps;
+    uint32_t restore_gdp_snap_idx;
+    uint32_t pad;
+} M5SeqSpan;
+
 // Per-layer packed descriptor supplied by Rust.
 // attn_kind: 0 = GDP (linear_attention), 1 = MQA (full_attention).
 // ffn_kind:  0 = None, 1 = Dense, 2 = MoE.
@@ -458,35 +468,58 @@ static id<MTLBuffer> m5_ensure_state_mtl4(EmlxLinear *linear, EmlxMtl4State *m4,
 }
 #endif
 
-// Execute Mistral 5 layers `start_layer..layer_count` (+ optional final readout and GPU greedy lm_head)
-// in ONE single Metal 4 command buffer and ONE wait!
-// On a cold MoE miss at layer L, `layer_status[L] & 1 != 0`, `layer_ids[L]` holds the exact selected IDs
-// for layer L, layers 0..L-1 have completed cleanly, and `streams_io` holds the exact live 3-stream
-// state entering layer L so the caller can prefetch only missing experts and resume at layer L.
-bool emlx_mistral5_forward(void *handle,
-                           const M5RunConfig *cfg,
-                           const M5LayerDesc *layers,
-                           size_t start_layer,
-                           size_t layer_count,
-                           float *streams_io,
-                           size_t count,
-                           void *const *slabs,
-                           size_t slab_count,
-                           uint32_t *layer_status_out,
-                           uint32_t *layer_ids_out,
-                           float *final_hidden_out,
-                           uint32_t *greedy_tokens_out,
-                           char *error,
-                           size_t capacity) {
+// Execute Mistral 5 layers `start_layer..layer_count` across `seq_count` concurrent sequences
+// (`1 <= seq_count <= 8`, total `count <= 16` tokens) in ONE Metal command buffer and ONE wait!
+// All shared Q8/BF16 projections, MoE expert reads (grouped via moe_group), and greedy lm_head
+// execute once across all `count` tokens, while GDP/MQA/DSA indexer state stays strictly isolated
+// per sequence. On a cold MoE miss at layer L, `layer_status[L] & 1 != 0` before any sequence's
+// layer-L state is mutated so the caller can load missing experts and resume cleanly at layer L.
+bool emlx_mistral5_forward_batch(void *handle,
+                                 const M5RunConfig *cfg,
+                                 const M5LayerDesc *layers,
+                                 size_t start_layer,
+                                 size_t layer_count,
+                                 const M5SeqSpan *seqs,
+                                 size_t seq_count,
+                                 void **seq_state_bufs,
+                                 void **seq_idx_k_bufs,
+                                 void **seq_snap_bufs,
+                                 float *streams_io,
+                                 size_t count,
+                                 void *const *slabs,
+                                 size_t slab_count,
+                                 uint32_t *layer_status_out,
+                                 uint32_t *layer_ids_out,
+                                 float *final_hidden_out,
+                                 uint32_t *greedy_tokens_out,
+                                 char *error,
+                                 size_t capacity) {
     @autoreleasepool {
         EmlxLinear *linear = (__bridge EmlxLinear *)handle;
         if (!ensure_staging(linear, error, capacity)) return false;
         EmlxM5State *m5 = m5_ensure_pipelines(linear, error, capacity);
         if (!m5) return false;
-        if (!count || count > 16 || start_layer > layer_count || layer_count > 64) {
-            report(error, capacity, @"Invalid Mistral 5 dispatch bounds");
+        if (!count || count > 16 || !seq_count || seq_count > 8 || !seqs || !seq_state_bufs ||
+            start_layer > layer_count || layer_count > 64) {
+            report(error, capacity, @"Invalid Mistral 5 batched dispatch bounds");
             return false;
         }
+        size_t total_seq_toks = 0;
+        size_t max_end = 0;
+        for (size_t s = 0; s < seq_count; ++s) {
+            if (!seqs[s].tok_len || seqs[s].tok_off != total_seq_toks) {
+                report(error, capacity, @"Invalid Mistral 5 sequence span layout");
+                return false;
+            }
+            total_seq_toks += seqs[s].tok_len;
+            size_t end = (size_t)seqs[s].base_pos + seqs[s].tok_len;
+            if (end > max_end) max_end = end;
+        }
+        if (total_seq_toks != count) {
+            report(error, capacity, @"Mistral 5 sequence span sum disagrees with token count");
+            return false;
+        }
+
         const M5Pipelines *p = &m5->p;
         size_t hidden = cfg->hidden;
         size_t packed_stride = cfg->channels + (size_t)cfg->linear_heads * cfg->dv;
@@ -500,7 +533,7 @@ bool emlx_mistral5_forward(void *handle,
         size_t greedy_rows = cfg->do_greedy ? (cfg->greedy_last_only ? 1u : count) : 0u;
         size_t vocab_tiles = vocab ? ((vocab + 511u) / 512u) : 0u;
 
-        // Plan staging layout (everything fits in ~11 MiB of 64 MiB staging!).
+        // Plan staging layout (everything fits in ~19 MiB of 64 MiB staging!).
         size_t cursor = 0, limit = linear->staging.length;
         size_t off_stop, off_invalid, off_streams;
         size_t off_attn_in, off_shortcut, off_ffn_in, off_attn_out, off_routed_out, off_ffn_out;
@@ -515,8 +548,8 @@ bool emlx_mistral5_forward(void *handle,
         for (size_t l = start_layer; l < layer_count; ++l) {
             if (layers[l].attn_kind == 1 && layers[l].has_indexer) { has_any_idx = true; break; }
         }
-        bool need_sparse = has_any_idx && (cfg->base_pos + count > cfg->idx_topk);
-        size_t score_stride = ((cfg->base_pos + count + 3u) / 4u) * 4u;
+        bool need_sparse = has_any_idx && (max_end > cfg->idx_topk);
+        size_t score_stride = ((max_end + 3u) / 4u) * 4u;
 
         bool ok = region(&cursor, 1, sizeof(uint32_t), limit, &off_stop) &&
                   region(&cursor, 1, sizeof(uint32_t), limit, &off_invalid) &&
@@ -575,16 +608,11 @@ bool emlx_mistral5_forward(void *handle,
         size_t gdp_floats = (size_t)cfg->linear_heads * cfg->dv * cfg->dk +
                             (size_t)cfg->channels * (cfg->kernel_size - 1u);
         size_t gdp_bytes = gdp_floats * sizeof(float);
-        size_t mqa_need = (size_t)(cfg->base_pos + count) * 2u * cfg->dim *
-                          (cfg->kv_fp16 ? sizeof(uint16_t) : sizeof(float));
-        size_t idx_k_need = has_any_idx ? ((size_t)(cfg->base_pos + count) * cfg->idx_dim *
-                          (cfg->kv_fp16 ? sizeof(uint16_t) : sizeof(float))) : 0u;
+        size_t kv_elem_bytes = cfg->kv_fp16 ? sizeof(uint16_t) : sizeof(float);
 
-        id<MTLBuffer> memories[64] = {nil};
-        id<MTLBuffer> idx_k_mems[64] = {nil};
-        id<MTLBuffer> snap_mems[64] = {nil};
-        bool rec_snaps = (cfg->record_gdp_snaps != 0u);
-        size_t snap_need = rec_snaps ? (count * gdp_bytes) : 0u;
+        id<MTLBuffer> memories[8][64] = {{nil}};
+        id<MTLBuffer> idx_k_mems[8][64] = {{nil}};
+        id<MTLBuffer> snap_mems[8][64] = {{nil}};
         int prof_mode = emlx_profile_mode();
         bool use_mtl4 = false;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
@@ -615,54 +643,62 @@ bool emlx_mistral5_forward(void *handle,
                     return false;
                 }
                 bool did_blit = false;
-                bool do_restore = (start_layer == 0 && cfg->restore_gdp_snap_idx != 0u);
-                size_t rst_off = do_restore ? ((size_t)(cfg->restore_gdp_snap_idx - 1u) * gdp_bytes) : 0u;
-                for (size_t l = start_layer; l < layer_count; ++l) {
-                    id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;
-                    if (layers[l].attn_kind == 0) {
-                        memories[l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old, gdp_bytes, false);
-                        if (memories[l] && do_restore && layers[l].snap_buf) {
-                            id<MTLBuffer> sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
-                            if (!sn || rst_off + gdp_bytes > sn.length) {
-                                [m4->enc_adapter endEncoding];
-                                report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
-                                return false;
-                            }
-                            (void)mtl4_ensure_resident(m4, sn);
-                            (void)mtl4_ensure_resident(m4, memories[l]);
-                            [enc4 copyFromBuffer:sn sourceOffset:rst_off toBuffer:memories[l] destinationOffset:0 size:gdp_bytes];
-                            did_blit = true;
-                        }
-                        if (memories[l] && rec_snaps && layers[l].snap_buf) {
-                            id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
-                            if (old_sn && old_sn.length >= snap_need) {
-                                snap_mems[l] = old_sn;
-                            } else {
-                                snap_mems[l] = pool_take(linear, snap_need);
-                                if (!snap_mems[l]) {
+                for (size_t s = 0; s < seq_count; ++s) {
+                    bool do_restore = (start_layer == 0 && seqs[s].restore_gdp_snap_idx != 0u);
+                    size_t rst_off = do_restore ? ((size_t)(seqs[s].restore_gdp_snap_idx - 1u) * gdp_bytes) : 0u;
+                    bool rec_snaps = (seqs[s].record_gdp_snaps != 0u);
+                    size_t snap_need = rec_snaps ? ((size_t)seqs[s].tok_len * gdp_bytes) : 0u;
+                    size_t seq_end = (size_t)seqs[s].base_pos + seqs[s].tok_len;
+                    size_t mqa_need = seq_end * 2u * cfg->dim * kv_elem_bytes;
+                    size_t idx_k_need = has_any_idx ? (seq_end * cfg->idx_dim * kv_elem_bytes) : 0u;
+                    for (size_t l = start_layer; l < layer_count; ++l) {
+                        size_t sl = s * layer_count + l;
+                        id<MTLBuffer> old = (__bridge id<MTLBuffer>)seq_state_bufs[sl];
+                        if (layers[l].attn_kind == 0) {
+                            memories[s][l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old, gdp_bytes, false);
+                            if (memories[s][l] && do_restore && seq_snap_bufs) {
+                                id<MTLBuffer> sn = (__bridge id<MTLBuffer>)seq_snap_bufs[sl];
+                                if (!sn || rst_off + gdp_bytes > sn.length) {
                                     [m4->enc_adapter endEncoding];
-                                    report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
+                                    report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
                                     return false;
                                 }
-                                (void)mtl4_ensure_resident(m4, snap_mems[l]);
+                                (void)mtl4_ensure_resident(m4, sn);
+                                (void)mtl4_ensure_resident(m4, memories[s][l]);
+                                [enc4 copyFromBuffer:sn sourceOffset:rst_off toBuffer:memories[s][l] destinationOffset:0 size:gdp_bytes];
+                                did_blit = true;
+                            }
+                            if (memories[s][l] && rec_snaps && seq_snap_bufs) {
+                                id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)seq_snap_bufs[sl];
+                                if (old_sn && old_sn.length >= snap_need) {
+                                    snap_mems[s][l] = old_sn;
+                                } else {
+                                    snap_mems[s][l] = pool_take(linear, snap_need);
+                                    if (!snap_mems[s][l]) {
+                                        [m4->enc_adapter endEncoding];
+                                        report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
+                                        return false;
+                                    }
+                                    (void)mtl4_ensure_resident(m4, snap_mems[s][l]);
+                                }
+                            }
+                        } else {
+                            memories[s][l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old, mqa_need, true);
+                            if (memories[s][l] && layers[l].has_indexer && seq_idx_k_bufs) {
+                                id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)seq_idx_k_bufs[sl];
+                                idx_k_mems[s][l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old_ik, idx_k_need, true);
+                                if (!idx_k_mems[s][l]) {
+                                    [enc4 endEncoding];
+                                    report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
+                                    return false;
+                                }
                             }
                         }
-                    } else {
-                        memories[l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old, mqa_need, true);
-                        if (memories[l] && layers[l].has_indexer && layers[l].idx_k_buf) {
-                            id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)*layers[l].idx_k_buf;
-                            idx_k_mems[l] = m5_ensure_state_mtl4(linear, m4, enc4, &did_blit, old_ik, idx_k_need, true);
-                            if (!idx_k_mems[l]) {
-                                [enc4 endEncoding];
-                                report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
-                                return false;
-                            }
+                        if (!memories[s][l]) {
+                            [enc4 endEncoding];
+                            report(error, capacity, @"Could not allocate Mistral 5 private attention state");
+                            return false;
                         }
-                    }
-                    if (!memories[l]) {
-                        [enc4 endEncoding];
-                        report(error, capacity, @"Could not allocate Mistral 5 private attention state");
-                        return false;
                     }
                 }
                 if (did_blit) {
@@ -676,57 +712,65 @@ bool emlx_mistral5_forward(void *handle,
 #endif
         {
             id<MTLBlitCommandEncoder> blit = nil;
-            bool do_restore = (start_layer == 0 && cfg->restore_gdp_snap_idx != 0u);
-            size_t rst_off = do_restore ? ((size_t)(cfg->restore_gdp_snap_idx - 1u) * gdp_bytes) : 0u;
-            for (size_t l = start_layer; l < layer_count; ++l) {
-                id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;
-                if (layers[l].attn_kind == 0) {
-                    memories[l] = m5_ensure_state_mtl3(linear, command, &blit, old, gdp_bytes, false);
-                    if (memories[l] && do_restore && layers[l].snap_buf) {
-                        id<MTLBuffer> sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
-                        if (!sn || rst_off + gdp_bytes > sn.length) {
-                            if (blit) [blit endEncoding];
-                            report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
-                            return false;
-                        }
-                        if (!blit) {
-                            blit = [command blitCommandEncoder];
-                            if (!blit) {
-                                report(error, capacity, @"Could not create deferred GDP restore blit encoder");
-                                return false;
-                            }
-                        }
-                        [blit copyFromBuffer:sn sourceOffset:rst_off toBuffer:memories[l] destinationOffset:0 size:gdp_bytes];
-                    }
-                    if (memories[l] && rec_snaps && layers[l].snap_buf) {
-                        id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
-                        if (old_sn && old_sn.length >= snap_need) {
-                            snap_mems[l] = old_sn;
-                        } else {
-                            snap_mems[l] = pool_take(linear, snap_need);
-                            if (!snap_mems[l]) {
+            for (size_t s = 0; s < seq_count; ++s) {
+                bool do_restore = (start_layer == 0 && seqs[s].restore_gdp_snap_idx != 0u);
+                size_t rst_off = do_restore ? ((size_t)(seqs[s].restore_gdp_snap_idx - 1u) * gdp_bytes) : 0u;
+                bool rec_snaps = (seqs[s].record_gdp_snaps != 0u);
+                size_t snap_need = rec_snaps ? ((size_t)seqs[s].tok_len * gdp_bytes) : 0u;
+                size_t seq_end = (size_t)seqs[s].base_pos + seqs[s].tok_len;
+                size_t mqa_need = seq_end * 2u * cfg->dim * kv_elem_bytes;
+                size_t idx_k_need = has_any_idx ? (seq_end * cfg->idx_dim * kv_elem_bytes) : 0u;
+                for (size_t l = start_layer; l < layer_count; ++l) {
+                    size_t sl = s * layer_count + l;
+                    id<MTLBuffer> old = (__bridge id<MTLBuffer>)seq_state_bufs[sl];
+                    if (layers[l].attn_kind == 0) {
+                        memories[s][l] = m5_ensure_state_mtl3(linear, command, &blit, old, gdp_bytes, false);
+                        if (memories[s][l] && do_restore && seq_snap_bufs) {
+                            id<MTLBuffer> sn = (__bridge id<MTLBuffer>)seq_snap_bufs[sl];
+                            if (!sn || rst_off + gdp_bytes > sn.length) {
                                 if (blit) [blit endEncoding];
-                                report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
+                                report(error, capacity, @"Invalid deferred Mistral 5 GDP snapshot restore bounds");
+                                return false;
+                            }
+                            if (!blit) {
+                                blit = [command blitCommandEncoder];
+                                if (!blit) {
+                                    report(error, capacity, @"Could not create deferred GDP restore blit encoder");
+                                    return false;
+                                }
+                            }
+                            [blit copyFromBuffer:sn sourceOffset:rst_off toBuffer:memories[s][l] destinationOffset:0 size:gdp_bytes];
+                        }
+                        if (memories[s][l] && rec_snaps && seq_snap_bufs) {
+                            id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)seq_snap_bufs[sl];
+                            if (old_sn && old_sn.length >= snap_need) {
+                                snap_mems[s][l] = old_sn;
+                            } else {
+                                snap_mems[s][l] = pool_take(linear, snap_need);
+                                if (!snap_mems[s][l]) {
+                                    if (blit) [blit endEncoding];
+                                    report(error, capacity, @"Could not allocate Mistral 5 GDP snapshot buffer");
+                                    return false;
+                                }
+                            }
+                        }
+                    } else {
+                        memories[s][l] = m5_ensure_state_mtl3(linear, command, &blit, old, mqa_need, true);
+                        if (memories[s][l] && layers[l].has_indexer && seq_idx_k_bufs) {
+                            id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)seq_idx_k_bufs[sl];
+                            idx_k_mems[s][l] = m5_ensure_state_mtl3(linear, command, &blit, old_ik, idx_k_need, true);
+                            if (!idx_k_mems[s][l]) {
+                                if (blit) [blit endEncoding];
+                                report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
                                 return false;
                             }
                         }
                     }
-                } else {
-                    memories[l] = m5_ensure_state_mtl3(linear, command, &blit, old, mqa_need, true);
-                    if (memories[l] && layers[l].has_indexer && layers[l].idx_k_buf) {
-                        id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)*layers[l].idx_k_buf;
-                        idx_k_mems[l] = m5_ensure_state_mtl3(linear, command, &blit, old_ik, idx_k_need, true);
-                        if (!idx_k_mems[l]) {
-                            if (blit) [blit endEncoding];
-                            report(error, capacity, @"Could not allocate Mistral 5 indexer key buffer");
-                            return false;
-                        }
+                    if (!memories[s][l]) {
+                        if (blit) [blit endEncoding];
+                        report(error, capacity, @"Could not allocate Mistral 5 private attention state");
+                        return false;
                     }
-                }
-                if (!memories[l]) {
-                    if (blit) [blit endEncoding];
-                    report(error, capacity, @"Could not allocate Mistral 5 private attention state");
-                    return false;
                 }
             }
             if (blit) [blit endEncoding];
@@ -891,28 +935,31 @@ bool emlx_mistral5_forward(void *handle,
             }
             staging_barrier(linear, encoder);
 
-            // Step 4: Attention core (GDP conv -> GDP delta_gate, or MQA write_kv -> MQA flash)
-            //         overlapped with MoE 3-bit w2+combine!
+            // Step 4: Attention core (per-sequence GDP conv -> GDP delta_gate, or MQA write_kv -> MQA flash)
+            //         overlapped with MoE w2+combine across all `count` tokens!
             if (L->attn_kind == 0) {
                 prof_stage(&prof, command, &encoder, ProfDeltaAttn);
-                id<MTLBuffer> snBuf = (rec_snaps && snap_mems[l]) ? snap_mems[l] : memories[l];
-                M5GdpShape gs = {
-                    cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
-                    cfg->channels, (uint32_t)packed_stride, (uint32_t)count, 0u,
-                    L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
-                    cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps,
-                    (rec_snaps && snap_mems[l]) ? (uint32_t)gdp_floats : 0u
-                };
                 [encoder setComputePipelineState:p->gdp_conv];
-                [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
-                [encoder setBuffer:auxBuf offset:0 atIndex:2];
-                [encoder setBuffer:memories[l] offset:0 atIndex:3];
-                [encoder setBuffer:linear->staging offset:off_invalid atIndex:4];
-                [encoder setBuffer:linear->staging offset:off_stop atIndex:5];
-                [encoder setBuffer:snBuf offset:0 atIndex:6];
-                [encoder dispatchThreads:MTLSizeMake(cfg->channels, 1, 1)
-                   threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                for (size_t s = 0; s < seq_count; ++s) {
+                    bool rec_s = (seqs[s].record_gdp_snaps != 0u) && (snap_mems[s][l] != nil);
+                    id<MTLBuffer> snBuf = rec_s ? snap_mems[s][l] : memories[s][l];
+                    M5GdpShape gs = {
+                        cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
+                        cfg->channels, (uint32_t)packed_stride, seqs[s].tok_len, seqs[s].tok_off,
+                        L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
+                        cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps,
+                        rec_s ? (uint32_t)gdp_floats : 0u
+                    };
+                    [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
+                    [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                    [encoder setBuffer:memories[s][l] offset:0 atIndex:3];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:4];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:5];
+                    [encoder setBuffer:snBuf offset:0 atIndex:6];
+                    [encoder dispatchThreads:MTLSizeMake(cfg->channels, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 if (L->ffn_kind == 2) {
                     prof_stage(&prof, command, &encoder, ProfMoeDown);
                     bool moe_u2 = (cfg->expert_bits == 2u);
@@ -964,17 +1011,28 @@ bool emlx_mistral5_forward(void *handle,
 
                 prof_stage(&prof, command, &encoder, ProfDeltaAttn);
                 [encoder setComputePipelineState:p->gdp_delta_gate];
-                [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
-                [encoder setBuffer:linear->staging offset:off_params atIndex:2];
-                [encoder setBuffer:auxBuf offset:0 atIndex:3];
-                [encoder setBuffer:memories[l] offset:0 atIndex:4];
-                [encoder setBuffer:linear->staging offset:off_mixed atIndex:5];
-                [encoder setBuffer:linear->staging offset:off_invalid atIndex:6];
-                [encoder setBuffer:linear->staging offset:off_stop atIndex:7];
-                [encoder setBuffer:snBuf offset:0 atIndex:8];
-                [encoder dispatchThreadgroups:MTLSizeMake(cfg->linear_heads, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                for (size_t s = 0; s < seq_count; ++s) {
+                    bool rec_s = (seqs[s].record_gdp_snaps != 0u) && (snap_mems[s][l] != nil);
+                    id<MTLBuffer> snBuf = rec_s ? snap_mems[s][l] : memories[s][l];
+                    M5GdpShape gs = {
+                        cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
+                        cfg->channels, (uint32_t)packed_stride, seqs[s].tok_len, seqs[s].tok_off,
+                        L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
+                        cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps,
+                        rec_s ? (uint32_t)gdp_floats : 0u
+                    };
+                    [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
+                    [encoder setBuffer:linear->staging offset:off_params atIndex:2];
+                    [encoder setBuffer:auxBuf offset:0 atIndex:3];
+                    [encoder setBuffer:memories[s][l] offset:0 atIndex:4];
+                    [encoder setBuffer:linear->staging offset:off_mixed atIndex:5];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:6];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:7];
+                    [encoder setBuffer:snBuf offset:0 atIndex:8];
+                    [encoder dispatchThreadgroups:MTLSizeMake(cfg->linear_heads, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 if (L->ffn_kind == 2) {
                     M5RmsShape rs = {cfg->latent, (uint32_t)count, L->routed_norm_off, cfg->eps};
                     [encoder setComputePipelineState:p->rms_norm];
@@ -990,34 +1048,39 @@ bool emlx_mistral5_forward(void *handle,
             } else {
                 prof_stage(&prof, command, &encoder, ProfGqaAttn);
                 bool layer_sparse = (L->has_indexer != 0u) && need_sparse;
-                M5MqaShape ms_q = {
-                    cfg->heads, cfg->dim, (uint32_t)qkv_stride,
-                    cfg->base_pos, (uint32_t)count, 0u,
-                    cfg->kv_fp16, layer_sparse ? 1u : 0u, cfg->idx_topk
-                };
                 [encoder setComputePipelineState:p->mqa_write_kv];
-                [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
-                [encoder setBuffer:memories[l] offset:0 atIndex:2];
-                [encoder setBuffer:linear->staging offset:off_stop atIndex:3];
-                size_t kv_n = count * 2u * cfg->dim;
-                [encoder dispatchThreads:MTLSizeMake(kv_n, 1, 1)
-                   threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, kv_n), 1, 1)];
-                if (L->has_indexer) {
-                    M5IdxShape is_k = {
-                        (uint32_t)hidden, cfg->idx_heads, cfg->idx_dim, cfg->idx_topk,
-                        cfg->base_pos, (uint32_t)count, cfg->kv_fp16, (uint32_t)score_stride,
-                        L->idx_qnorm_w_off, L->idx_qnorm_b_off, L->idx_knorm_w_off, L->idx_knorm_b_off,
-                        cfg->idx_eps
+                for (size_t s = 0; s < seq_count; ++s) {
+                    M5MqaShape ms_q = {
+                        cfg->heads, cfg->dim, (uint32_t)qkv_stride,
+                        seqs[s].base_pos, seqs[s].tok_len, seqs[s].tok_off,
+                        cfg->kv_fp16, 0u, cfg->idx_topk
                     };
+                    [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
+                    [encoder setBuffer:memories[s][l] offset:0 atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:3];
+                    size_t kv_n = (size_t)seqs[s].tok_len * 2u * cfg->dim;
+                    [encoder dispatchThreads:MTLSizeMake(kv_n, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, kv_n), 1, 1)];
+                }
+                if (L->has_indexer) {
                     [encoder setComputePipelineState:p->idx_knorm_write];
-                    [encoder setBytes:&is_k length:sizeof(is_k) atIndex:0];
-                    [encoder setBuffer:linear->staging offset:off_idx_k atIndex:1];
-                    [encoder setBuffer:auxBuf offset:0 atIndex:2];
-                    [encoder setBuffer:idx_k_mems[l] offset:0 atIndex:3];
-                    [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
-                    [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+                    for (size_t s = 0; s < seq_count; ++s) {
+                        M5IdxShape is_k = {
+                            (uint32_t)hidden, cfg->idx_heads, cfg->idx_dim, cfg->idx_topk,
+                            seqs[s].base_pos, seqs[s].tok_len, cfg->kv_fp16, (uint32_t)score_stride,
+                            L->idx_qnorm_w_off, L->idx_qnorm_b_off, L->idx_knorm_w_off, L->idx_knorm_b_off,
+                            cfg->idx_eps
+                        };
+                        size_t seq_k_off = off_idx_k + (size_t)seqs[s].tok_off * cfg->idx_dim * sizeof(float);
+                        [encoder setBytes:&is_k length:sizeof(is_k) atIndex:0];
+                        [encoder setBuffer:linear->staging offset:seq_k_off atIndex:1];
+                        [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                        [encoder setBuffer:idx_k_mems[s][l] offset:0 atIndex:3];
+                        [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                        [encoder dispatchThreadgroups:MTLSizeMake(seqs[s].tok_len, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(SimdWidth, 1, 1)];
+                    }
                     if (layer_sparse) {
                         if (!m5_encode_q8(linear, p, encoder, &L->idx_wq_b, off_idx_qn, off_idx_q, off_stop, count, 0.0f)) {
                             [encoder endEncoding];
@@ -1075,43 +1138,71 @@ bool emlx_mistral5_forward(void *handle,
                 }
 
                 if (layer_sparse) {
-                    M5IdxShape is_s = {
-                        (uint32_t)hidden, cfg->idx_heads, cfg->idx_dim, cfg->idx_topk,
-                        cfg->base_pos, (uint32_t)count, cfg->kv_fp16, (uint32_t)score_stride,
-                        L->idx_qnorm_w_off, L->idx_qnorm_b_off, L->idx_knorm_w_off, L->idx_knorm_b_off,
-                        cfg->idx_eps
-                    };
                     [encoder setComputePipelineState:p->idx_score];
-                    [encoder setBytes:&is_s length:sizeof(is_s) atIndex:0];
-                    [encoder setBuffer:linear->staging offset:off_idx_q atIndex:1];
-                    [encoder setBuffer:linear->staging offset:off_idx_w atIndex:2];
-                    [encoder setBuffer:idx_k_mems[l] offset:0 atIndex:3];
-                    [encoder setBuffer:linear->staging offset:off_idx_sc atIndex:4];
-                    [encoder setBuffer:linear->staging offset:off_stop atIndex:5];
-                    [encoder dispatchThreadgroups:MTLSizeMake(score_stride / 4u, count, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    for (size_t s = 0; s < seq_count; ++s) {
+                        if ((size_t)seqs[s].base_pos + seqs[s].tok_len <= cfg->idx_topk) continue;
+                        M5IdxShape is_s = {
+                            (uint32_t)hidden, cfg->idx_heads, cfg->idx_dim, cfg->idx_topk,
+                            seqs[s].base_pos, seqs[s].tok_len, cfg->kv_fp16, (uint32_t)score_stride,
+                            L->idx_qnorm_w_off, L->idx_qnorm_b_off, L->idx_knorm_w_off, L->idx_knorm_b_off,
+                            cfg->idx_eps
+                        };
+                        size_t q_off = off_idx_q + (size_t)seqs[s].tok_off * cfg->idx_heads * cfg->idx_dim * sizeof(float);
+                        size_t w_off = off_idx_w + (size_t)seqs[s].tok_off * cfg->idx_heads * sizeof(float);
+                        size_t sc_off = off_idx_sc + (size_t)seqs[s].tok_off * score_stride * sizeof(float);
+                        [encoder setBytes:&is_s length:sizeof(is_s) atIndex:0];
+                        [encoder setBuffer:linear->staging offset:q_off atIndex:1];
+                        [encoder setBuffer:linear->staging offset:w_off atIndex:2];
+                        [encoder setBuffer:idx_k_mems[s][l] offset:0 atIndex:3];
+                        [encoder setBuffer:linear->staging offset:sc_off atIndex:4];
+                        [encoder setBuffer:linear->staging offset:off_stop atIndex:5];
+                        [encoder dispatchThreadgroups:MTLSizeMake(score_stride / 4u, seqs[s].tok_len, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                     staging_barrier(linear, encoder);
 
                     [encoder setComputePipelineState:p->idx_topk];
-                    [encoder setBytes:&is_s length:sizeof(is_s) atIndex:0];
-                    [encoder setBuffer:linear->staging offset:off_idx_sc atIndex:1];
-                    [encoder setBuffer:linear->staging offset:off_idx_ind atIndex:2];
-                    [encoder setBuffer:linear->staging offset:off_stop atIndex:3];
-                    [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    for (size_t s = 0; s < seq_count; ++s) {
+                        if ((size_t)seqs[s].base_pos + seqs[s].tok_len <= cfg->idx_topk) continue;
+                        M5IdxShape is_s = {
+                            (uint32_t)hidden, cfg->idx_heads, cfg->idx_dim, cfg->idx_topk,
+                            seqs[s].base_pos, seqs[s].tok_len, cfg->kv_fp16, (uint32_t)score_stride,
+                            L->idx_qnorm_w_off, L->idx_qnorm_b_off, L->idx_knorm_w_off, L->idx_knorm_b_off,
+                            cfg->idx_eps
+                        };
+                        size_t sc_off = off_idx_sc + (size_t)seqs[s].tok_off * score_stride * sizeof(float);
+                        size_t ind_off = off_idx_ind + (size_t)seqs[s].tok_off * cfg->idx_topk * sizeof(uint32_t);
+                        [encoder setBytes:&is_s length:sizeof(is_s) atIndex:0];
+                        [encoder setBuffer:linear->staging offset:sc_off atIndex:1];
+                        [encoder setBuffer:linear->staging offset:ind_off atIndex:2];
+                        [encoder setBuffer:linear->staging offset:off_stop atIndex:3];
+                        [encoder dispatchThreadgroups:MTLSizeMake(seqs[s].tok_len, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     staging_barrier(linear, encoder);
                 }
 
                 [encoder setComputePipelineState:p->mqa_flash];
-                [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
-                [encoder setBuffer:memories[l] offset:0 atIndex:2];
-                [encoder setBuffer:linear->staging offset:off_mixed atIndex:3];
-                [encoder setBuffer:linear->staging offset:(layer_sparse ? off_idx_ind : off_stop) atIndex:4];
-                [encoder setBuffer:linear->staging offset:off_invalid atIndex:5];
-                [encoder setBuffer:linear->staging offset:off_stop atIndex:6];
-                [encoder dispatchThreadgroups:MTLSizeMake(cfg->heads, count, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                for (size_t s = 0; s < seq_count; ++s) {
+                    bool seq_sparse = layer_sparse && ((size_t)seqs[s].base_pos + seqs[s].tok_len > cfg->idx_topk);
+                    M5MqaShape ms_q = {
+                        cfg->heads, cfg->dim, (uint32_t)qkv_stride,
+                        seqs[s].base_pos, seqs[s].tok_len, seqs[s].tok_off,
+                        cfg->kv_fp16, seq_sparse ? 1u : 0u, cfg->idx_topk
+                    };
+                    size_t ind_off = seq_sparse
+                        ? (off_idx_ind + (size_t)seqs[s].tok_off * cfg->idx_topk * sizeof(uint32_t))
+                        : off_stop;
+                    [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_qkv atIndex:1];
+                    [encoder setBuffer:memories[s][l] offset:0 atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_mixed atIndex:3];
+                    [encoder setBuffer:linear->staging offset:ind_off atIndex:4];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:5];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:6];
+                    [encoder dispatchThreadgroups:MTLSizeMake(cfg->heads, seqs[s].tok_len, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 if (L->ffn_kind == 2) {
                     M5RmsShape rs = {cfg->latent, (uint32_t)count, L->routed_norm_off, cfg->eps};
                     [encoder setComputePipelineState:p->rms_norm];
@@ -1280,33 +1371,37 @@ bool emlx_mistral5_forward(void *handle,
         }
 
         // Publish any newly allocated/grown private state buffers back to Rust.
-        for (size_t l = start_layer; l < layer_count; ++l) {
-            id<MTLBuffer> old = (__bridge id<MTLBuffer>)*layers[l].state_buf;
-            if (memories[l] != old) {
-                if (old) {
-                    mtl4_untrack_buffer(old);
-                    CFRelease(*layers[l].state_buf);
-                }
-                *layers[l].state_buf = (__bridge_retained void *)memories[l];
-            }
-            if (layers[l].has_indexer && layers[l].idx_k_buf) {
-                id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)*layers[l].idx_k_buf;
-                if (idx_k_mems[l] != old_ik) {
-                    if (old_ik) {
-                        mtl4_untrack_buffer(old_ik);
-                        CFRelease(*layers[l].idx_k_buf);
+        for (size_t s = 0; s < seq_count; ++s) {
+            bool rec_s = (seqs[s].record_gdp_snaps != 0u);
+            for (size_t l = start_layer; l < layer_count; ++l) {
+                size_t sl = s * layer_count + l;
+                id<MTLBuffer> old = (__bridge id<MTLBuffer>)seq_state_bufs[sl];
+                if (memories[s][l] != old) {
+                    if (old) {
+                        mtl4_untrack_buffer(old);
+                        CFRelease(seq_state_bufs[sl]);
                     }
-                    *layers[l].idx_k_buf = (__bridge_retained void *)idx_k_mems[l];
+                    seq_state_bufs[sl] = (__bridge_retained void *)memories[s][l];
                 }
-            }
-            if (rec_snaps && layers[l].attn_kind == 0 && layers[l].snap_buf && snap_mems[l]) {
-                id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)*layers[l].snap_buf;
-                if (snap_mems[l] != old_sn) {
-                    if (old_sn) {
-                        mtl4_untrack_buffer(old_sn);
-                        CFRelease(*layers[l].snap_buf);
+                if (layers[l].has_indexer && seq_idx_k_bufs && idx_k_mems[s][l]) {
+                    id<MTLBuffer> old_ik = (__bridge id<MTLBuffer>)seq_idx_k_bufs[sl];
+                    if (idx_k_mems[s][l] != old_ik) {
+                        if (old_ik) {
+                            mtl4_untrack_buffer(old_ik);
+                            CFRelease(seq_idx_k_bufs[sl]);
+                        }
+                        seq_idx_k_bufs[sl] = (__bridge_retained void *)idx_k_mems[s][l];
                     }
-                    *layers[l].snap_buf = (__bridge_retained void *)snap_mems[l];
+                }
+                if (rec_s && layers[l].attn_kind == 0 && seq_snap_bufs && snap_mems[s][l]) {
+                    id<MTLBuffer> old_sn = (__bridge id<MTLBuffer>)seq_snap_bufs[sl];
+                    if (snap_mems[s][l] != old_sn) {
+                        if (old_sn) {
+                            mtl4_untrack_buffer(old_sn);
+                            CFRelease(seq_snap_bufs[sl]);
+                        }
+                        seq_snap_bufs[sl] = (__bridge_retained void *)snap_mems[s][l];
+                    }
                 }
             }
         }
@@ -1344,6 +1439,50 @@ bool emlx_mistral5_forward(void *handle,
         }
         return true;
     }
+}
+
+bool emlx_mistral5_forward(void *handle,
+                           const M5RunConfig *cfg,
+                           const M5LayerDesc *layers,
+                           size_t start_layer,
+                           size_t layer_count,
+                           float *streams_io,
+                           size_t count,
+                           void *const *slabs,
+                           size_t slab_count,
+                           uint32_t *layer_status_out,
+                           uint32_t *layer_ids_out,
+                           float *final_hidden_out,
+                           uint32_t *greedy_tokens_out,
+                           char *error,
+                           size_t capacity) {
+    if (layer_count > 64) {
+        report(error, capacity, @"Invalid Mistral 5 layer count");
+        return false;
+    }
+    void *state_bufs[64] = {NULL};
+    void *idx_k_bufs[64] = {NULL};
+    void *snap_bufs[64] = {NULL};
+    for (size_t l = 0; l < layer_count; ++l) {
+        state_bufs[l] = layers[l].state_buf ? *layers[l].state_buf : NULL;
+        idx_k_bufs[l] = layers[l].idx_k_buf ? *layers[l].idx_k_buf : NULL;
+        snap_bufs[l]  = layers[l].snap_buf  ? *layers[l].snap_buf  : NULL;
+    }
+    M5SeqSpan span = {
+        0u, (uint32_t)count, cfg->base_pos, cfg->record_gdp_snaps, cfg->restore_gdp_snap_idx, 0u
+    };
+    bool ok = emlx_mistral5_forward_batch(
+        handle, cfg, layers, start_layer, layer_count,
+        &span, 1u, state_bufs, idx_k_bufs, snap_bufs,
+        streams_io, count, slabs, slab_count,
+        layer_status_out, layer_ids_out, final_hidden_out, greedy_tokens_out,
+        error, capacity);
+    for (size_t l = 0; l < layer_count; ++l) {
+        if (layers[l].state_buf) *layers[l].state_buf = state_bufs[l];
+        if (layers[l].idx_k_buf) *layers[l].idx_k_buf = idx_k_bufs[l];
+        if (layers[l].snap_buf)  *layers[l].snap_buf  = snap_bufs[l];
+    }
+    return ok;
 }
 
 // Lazily build a shared 2-bit affine g64 private GPU shadow of lm_head (~240 MiB,

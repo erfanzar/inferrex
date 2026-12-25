@@ -251,20 +251,60 @@ impl Decoder<'_> {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let c = first.checkpoint;
         if matches!(first.state, State::Mistral5(_)) {
-            return rows.iter_mut().map(|(decoder, tokens)| {
-                if !std::ptr::eq(decoder.checkpoint, c) {
-                    return Err("mixed verification checkpoints".into());
+            if rows.len() == 1
+                || !rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Mistral5(_)))
+            {
+                return rows.iter_mut().map(|(decoder, tokens)| {
+                    if !std::ptr::eq(decoder.checkpoint, c) {
+                        return Err("mixed verification checkpoints".into());
+                    }
+                    let end = decoder.begin_chunk(tokens)?;
+                    let start = end - tokens.len();
+                    let submitted = tokens.len() - 1;
+                    let State::Mistral5(s) = &mut decoder.state else {
+                        return Err("mixed verification model types".into());
+                    };
+                    let (ids, replayed) = s.verify_greedy_mtp(c, tokens, start)?;
+                    decoder.finish_advance(start + ids.len());
+                    Ok((ids, submitted, replayed, Vec::new()))
+                }).collect();
+            }
+            let mut meta: Vec<Result<(usize, usize), String>> = rows
+                .iter_mut()
+                .map(|(decoder, tokens)| {
+                    let end = decoder.begin_chunk(tokens)?;
+                    Ok((end - tokens.len(), tokens.len() - 1))
+                })
+                .collect();
+            let mut active: Vec<(&mut crate::mistral5::Mistral5, &[u32], usize)> = Vec::with_capacity(rows.len());
+            let mut active_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(rows.len());
+            for (idx, ((decoder, tokens), m)) in rows.iter_mut().zip(&meta).enumerate() {
+                if let Ok((start, submitted)) = *m {
+                    let State::Mistral5(s) = &mut decoder.state else { unreachable!() };
+                    active.push((s, *tokens, start));
+                    active_meta.push((idx, start, submitted));
                 }
-                let end = decoder.begin_chunk(tokens)?;
-                let start = end - tokens.len();
-                let submitted = tokens.len() - 1;
-                let State::Mistral5(s) = &mut decoder.state else {
-                    return Err("mixed verification model types".into());
-                };
-                let (ids, replayed) = s.verify_greedy_mtp(c, tokens, start)?;
-                decoder.finish_advance(start + ids.len());
-                Ok((ids, submitted, replayed, Vec::new()))
-            }).collect();
+            }
+            let batch_out = crate::mistral5::Mistral5::verify_greedy_mtp_batch(c, &mut active);
+            drop(active);
+            let mut results: Vec<Result<(Vec<u32>, usize, usize, Vec<Vec<f32>>), String>> = meta
+                .drain(..)
+                .map(|m| match m {
+                    Ok(_) => Err("missing Mistral 5 batched verification output".into()),
+                    Err(e) => Err(e),
+                })
+                .collect();
+            for ((idx, start, submitted), res) in active_meta.into_iter().zip(batch_out) {
+                let (decoder, _) = &mut rows[idx];
+                match res {
+                    Ok((ids, replayed)) => {
+                        decoder.finish_advance(start + ids.len());
+                        results[idx] = Ok((ids, submitted, replayed, Vec::new()));
+                    }
+                    Err(e) => results[idx] = Err(e),
+                }
+            }
+            return results;
         }
         let vocab = first.vocab;
         let head = first.head().to_owned();
@@ -454,6 +494,14 @@ impl Decoder<'_> {
     {
         let Some((first, _)) = rows.first() else { return Vec::new() };
         let checkpoint = first.checkpoint;
+        if rows.len() > 1
+            && capture_layers.is_none()
+            && rows.iter().all(|(decoder, _)| {
+                std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Mistral5(_))
+            })
+        {
+            return Self::mistral5_chunks(checkpoint, rows, emits);
+        }
         if rows.len() == 1 || !rows.iter().all(|(decoder, _)| {
             std::ptr::eq(decoder.checkpoint, checkpoint) && matches!(decoder.state, State::Qwen4(_))
         }) {
@@ -462,6 +510,43 @@ impl Decoder<'_> {
             }).collect();
         }
         Self::qwen4_chunks_capturing(checkpoint, rows, capture_layers, emits)
+    }
+
+    fn mistral5_chunks(
+        checkpoint: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32])],
+        emits: &[bool],
+    ) -> Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> {
+        let meta: Vec<Result<(usize, usize), String>> = rows
+            .iter_mut()
+            .map(|(decoder, tokens)| {
+                let end = decoder.begin_chunk(tokens)?;
+                Ok((end - tokens.len(), end))
+            })
+            .collect();
+        let mut active: Vec<(&mut crate::mistral5::Mistral5, &[u32], usize, bool)> =
+            Vec::with_capacity(rows.len());
+        let mut active_meta: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+        for (idx, (((decoder, tokens), m), &emit)) in rows.iter_mut().zip(&meta).zip(emits).enumerate() {
+            if let Ok((start, end)) = *m {
+                let State::Mistral5(s) = &mut decoder.state else { unreachable!() };
+                active.push((s, *tokens, start, emit));
+                active_meta.push((idx, end));
+            }
+        }
+        let batch_out = crate::mistral5::Mistral5::forward_chunks_batch(checkpoint, &mut active);
+        drop(active);
+        let mut results: Vec<Result<(usize, Vec<f32>, Vec<Vec<f32>>, Option<u32>), String>> = meta
+            .into_iter()
+            .map(|m| match m {
+                Ok(_) => Err("missing Mistral 5 batched chunk output".into()),
+                Err(e) => Err(e),
+            })
+            .collect();
+        for ((idx, end), res) in active_meta.into_iter().zip(batch_out) {
+            results[idx] = res.map(|(hidden, tok)| (end, hidden, Vec::new(), tok));
+        }
+        results
     }
 
     fn qwen4_chunks_capturing(

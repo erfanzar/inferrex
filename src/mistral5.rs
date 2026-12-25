@@ -30,6 +30,7 @@ fn m5_prefill_min_tokens() -> usize {
     })
 }
 
+#[derive(Clone)]
 struct Config {
     hidden: usize,
     streams: usize,
@@ -311,6 +312,188 @@ impl Mistral5 {
         }
     }
 
+    pub(crate) fn verify_greedy_mtp_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize)],
+    ) -> Vec<Result<(Vec<u32>, usize), String>> {
+        let mut results = Vec::with_capacity(rows.len());
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Pack up to 8 GPU sequences with total tokens <= M5_BATCH_TOKENS (16).
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, toks, _) in rem.iter() {
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                if toks.len() < 2 || toks.len() > gpu.max_tile {
+                    break;
+                }
+                if take > 0 && (take >= 8 || tok_sum + toks.len() > M5_BATCH_TOKENS) {
+                    break;
+                }
+                tok_sum += toks.len();
+                take += 1;
+            }
+            if take <= 1 {
+                let (head, tail) = rem.split_at_mut(1);
+                let (m, toks, start_pos) = &mut head[0];
+                results.push(m.verify_greedy_mtp(c, toks, *start_pos));
+                rem = tail;
+                continue;
+            }
+            let (batch, tail) = rem.split_at_mut(take);
+            rem = tail;
+            let cfg = batch[0].0.cfg.clone();
+            let hidden = cfg.hidden;
+            let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
+                Vec::with_capacity(batch.len());
+            for (m, toks, start_pos) in batch.iter_mut() {
+                let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                gpu_rows.push((gpu, *toks, *start_pos));
+            }
+            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, true, true) {
+                Ok((final_buf, greedy_ids, true)) => {
+                    let mut tok_off = 0usize;
+                    for (gpu, toks, _) in gpu_rows {
+                        let count = toks.len();
+                        let seq_greedy = &greedy_ids[tok_off..tok_off + count];
+                        let accepted = seq_greedy
+                            .iter()
+                            .zip(&toks[1..])
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let keep = accepted + 1;
+                        let ids = seq_greedy[..keep].to_vec();
+                        if keep < count {
+                            gpu.pending_gdp_restore = Some(keep);
+                        }
+                        if let Some(mtp) = &mut gpu.mtp {
+                            if mtp.active {
+                                if let Some(prev_h) = mtp.last_target_h.take() {
+                                    mtp.pending_tokens.push(toks[0]);
+                                    mtp.pending_hiddens.extend_from_slice(&prev_h);
+                                }
+                                for i in 1..keep {
+                                    let h_off = (tok_off + i - 1) * hidden;
+                                    mtp.pending_tokens.push(toks[i]);
+                                    mtp.pending_hiddens.extend_from_slice(&final_buf[h_off..h_off + hidden]);
+                                }
+                                let last_off = (tok_off + keep - 1) * hidden;
+                                mtp.last_target_h = Some(final_buf[last_off..last_off + hidden].to_vec());
+                            }
+                        }
+                        tok_off += count;
+                        results.push(Ok((ids, 0)));
+                    }
+                }
+                _ => {
+                    // Bad speculative suffix in one or more sequences: restore each sequence's
+                    // pre-window GDP snapshot 0 and retry individually so healthy peers are unaffected.
+                    for (gpu, toks, start_pos) in gpu_rows {
+                        let all_snapped = gpu.layers.iter()
+                            .filter(|l| l.attn_kind == 0)
+                            .all(|l| !l.snap_buf.is_null() && !l.state_buf.is_null());
+                        if all_snapped {
+                            gpu.pending_gdp_restore = Some(0);
+                            results.push(gpu.verify_greedy_mtp(c, &cfg, toks, start_pos));
+                        } else {
+                            results.push(Err("Mistral 5 batched verification failed before GDP snapshot".into()));
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    pub(crate) fn forward_chunks_batch(
+        c: &Checkpoint,
+        rows: &mut [(&mut Self, &[u32], usize, bool)],
+    ) -> Vec<Result<(Vec<f32>, Option<u32>), String>> {
+        let mut results = Vec::with_capacity(rows.len());
+        let prefill_min = m5_prefill_min_tokens();
+        let mut rem = rows;
+        while !rem.is_empty() {
+            // Pack short GPU chunks (decode tokens or short prompt tiles) up to 8 seqs / 16 tokens;
+            // long prompts run solo so they hit Metal 4.1 NAX `try_prefill`.
+            let mut take = 0usize;
+            let mut tok_sum = 0usize;
+            for (m, toks, _, _) in rem.iter() {
+                let Engine::Gpu(gpu) = &m.engine else { break };
+                if toks.is_empty()
+                    || toks.len() > gpu.max_tile
+                    || (prefill_min > 0 && toks.len() >= prefill_min)
+                {
+                    break;
+                }
+                if take > 0 && (take >= 8 || tok_sum + toks.len() > M5_BATCH_TOKENS) {
+                    break;
+                }
+                tok_sum += toks.len();
+                take += 1;
+            }
+            if take <= 1 {
+                let (head, tail) = rem.split_at_mut(1);
+                let (m, toks, start_pos, emit_greedy) = &mut head[0];
+                results.push(m.forward_chunk(c, toks, *start_pos, *emit_greedy));
+                rem = tail;
+                continue;
+            }
+            let (batch, tail) = rem.split_at_mut(take);
+            rem = tail;
+            let cfg = batch[0].0.cfg.clone();
+            let hidden = cfg.hidden;
+            let any_greedy = batch.iter().any(|(_, _, _, emit)| *emit);
+            let mut gpu_rows: Vec<(&mut GpuMistral5, &[u32], usize)> =
+                Vec::with_capacity(batch.len());
+            let mut emit_flags: Vec<bool> = Vec::with_capacity(batch.len());
+            for (m, toks, start_pos, emit) in batch.iter_mut() {
+                let Engine::Gpu(gpu) = &mut m.engine else { unreachable!() };
+                gpu_rows.push((gpu, *toks, *start_pos));
+                emit_flags.push(*emit);
+            }
+            match GpuMistral5::forward_batch_ext(c, &cfg, &mut gpu_rows, true, any_greedy, false) {
+                Ok((final_buf, greedy_ids, greedy_ok)) => {
+                    let mut tok_off = 0usize;
+                    for ((gpu, toks, _), emit) in gpu_rows.into_iter().zip(emit_flags) {
+                        let count = toks.len();
+                        let mtp_active = gpu.mtp.as_ref().is_some_and(|m| m.active);
+                        if mtp_active {
+                            if let Some(mtp) = &mut gpu.mtp {
+                                if let Some(prev_h) = mtp.last_target_h.take() {
+                                    mtp.pending_tokens.push(toks[0]);
+                                    mtp.pending_hiddens.extend_from_slice(&prev_h);
+                                }
+                                for i in 0..count - 1 {
+                                    let h_off = (tok_off + i) * hidden;
+                                    mtp.pending_tokens.push(toks[i + 1]);
+                                    mtp.pending_hiddens.extend_from_slice(&final_buf[h_off..h_off + hidden]);
+                                }
+                                let last_off = (tok_off + count - 1) * hidden;
+                                mtp.last_target_h = Some(final_buf[last_off..last_off + hidden].to_vec());
+                            }
+                            if let Err(e) = gpu.flush_mtp_pending(c, &cfg, M5_BATCH_TOKENS - 1) {
+                                results.push(Err(e));
+                                tok_off += count;
+                                continue;
+                            }
+                        }
+                        let last_off = (tok_off + count - 1) * hidden;
+                        let final_hidden = final_buf[last_off..last_off + hidden].to_vec();
+                        let tok = (emit && greedy_ok).then(|| greedy_ids[tok_off + count - 1]);
+                        tok_off += count;
+                        results.push(Ok((final_hidden, tok)));
+                    }
+                }
+                Err(e) => {
+                    for _ in 0..gpu_rows.len() {
+                        results.push(Err(e.clone()));
+                    }
+                }
+            }
+        }
+        results
+    }
+
     pub(crate) fn context_limit(&self) -> usize {
         match &self.engine {
             Engine::Gpu(gpu) if gpu.has_indexer => 131_072,
@@ -514,6 +697,17 @@ struct M5MtpDesc {
     embed_pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct M5SeqSpan {
+    tok_off: u32,
+    tok_len: u32,
+    base_pos: u32,
+    record_gdp_snaps: u32,
+    restore_gdp_snap_idx: u32,
+    pad: u32,
+}
+
 unsafe extern "C" {
     fn emlx_pool_retain(handle: *mut c_void) -> *mut c_void;
     fn emlx_pool_recycle(pool_handle: *mut c_void, memory: *mut c_void);
@@ -524,6 +718,28 @@ unsafe extern "C" {
         layers: *const M5LayerDesc,
         start_layer: usize,
         layer_count: usize,
+        streams_io: *mut f32,
+        count: usize,
+        slabs: *const *mut c_void,
+        slab_count: usize,
+        layer_status_out: *mut u32,
+        layer_ids_out: *mut u32,
+        final_hidden_out: *mut f32,
+        greedy_tokens_out: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> bool;
+    fn emlx_mistral5_forward_batch(
+        handle: *mut c_void,
+        cfg: *const M5RunConfig,
+        layers: *const M5LayerDesc,
+        start_layer: usize,
+        layer_count: usize,
+        seqs: *const M5SeqSpan,
+        seq_count: usize,
+        seq_state_bufs: *mut *mut c_void,
+        seq_idx_k_bufs: *mut *mut c_void,
+        seq_snap_bufs: *mut *mut c_void,
         streams_io: *mut f32,
         count: usize,
         slabs: *const *mut c_void,
@@ -2218,6 +2434,234 @@ impl GpuMistral5 {
         }
 
         Ok((greedy_out, lm_head_proj.is_some()))
+    }
+
+    fn forward_batch_ext(
+        c: &Checkpoint,
+        cfg: &Config,
+        rows: &mut [(&mut GpuMistral5, &[u32], usize)],
+        do_readout: bool,
+        do_greedy: bool,
+        record_gdp_snaps: bool,
+    ) -> Result<(Vec<f32>, [u32; M5_BATCH_TOKENS], bool), String> {
+        let seq_count = rows.len();
+        if seq_count == 0 || seq_count > 8 {
+            return Err("invalid Mistral 5 batch sequence count".into());
+        }
+        let count: usize = rows.iter().map(|(_, toks, _)| toks.len()).sum();
+        if count == 0 || count > M5_BATCH_TOKENS {
+            return Err("invalid Mistral 5 batch token count".into());
+        }
+        let hidden = cfg.hidden;
+        let n_layers = rows[0].0.layers.len();
+        let embed_id = rows[0].0.embed_id;
+        let lm_head_id = rows[0].0.lm_head_id;
+        let expert_bits = rows[0].0.expert_bits;
+        let idx_heads = rows[0].0.idx_heads;
+        let idx_dim = rows[0].0.idx_dim;
+        let moe_inter = rows[0].0.moe_inter;
+        let dense_inter = rows[0].0.dense_inter;
+        let readout_aux_ptr = rows[0].0.readout_aux.handle.as_ptr();
+        let readout_logit_off = rows[0].0.readout_logit_off;
+        let readout_norm_off = rows[0].0.readout_norm_off;
+        let slots = count * cfg.top_k;
+
+        let mut streams_buf = Vec::with_capacity(count * 3 * hidden);
+        let mut emb = Vec::with_capacity(hidden);
+        let mut restore_slots = Vec::with_capacity(seq_count);
+        let mut spans = Vec::with_capacity(seq_count);
+        let mut tok_off = 0usize;
+        for (gpu, toks, base_pos) in rows.iter_mut() {
+            restore_slots.push(gpu.pending_gdp_restore.take());
+            spans.push(M5SeqSpan {
+                tok_off: tok_off as u32,
+                tok_len: toks.len() as u32,
+                base_pos: *base_pos as u32,
+                record_gdp_snaps: u32::from(record_gdp_snaps),
+                restore_gdp_snap_idx: 0,
+                pad: 0,
+            });
+            for &tok in *toks {
+                emb.clear();
+                let n = c.row_into_by_id(embed_id, "language_model.model.embed_tokens", tok as usize, &mut emb)?;
+                if n != hidden {
+                    return Err(format!("embed_tokens: expected {hidden}, got {n}"));
+                }
+                for _ in 0..3 {
+                    streams_buf.extend_from_slice(&emb);
+                }
+            }
+            tok_off += toks.len();
+        }
+
+        let mut seq_state_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        let mut seq_idx_k_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        let mut seq_snap_bufs = vec![ptr::null_mut(); seq_count * n_layers];
+        for (s, (gpu, _, _)) in rows.iter().enumerate() {
+            for l in 0..n_layers {
+                let sl = s * n_layers + l;
+                seq_state_bufs[sl] = gpu.layers[l].state_buf;
+                seq_idx_k_bufs[sl] = gpu.layers[l].idx_k_buf;
+                seq_snap_bufs[sl] = gpu.layers[l].snap_buf;
+            }
+        }
+
+        let mut status_buf = vec![0u32; n_layers];
+        let mut ids_buf = vec![0u32; n_layers * slots];
+        let mut final_buf = if do_readout { vec![0.0f32; count * hidden] } else { Vec::new() };
+        let lm_head_proj = if do_readout && do_greedy {
+            if let Some(hid) = lm_head_id {
+                let m = c.projection_matrix_by_id(hid, "language_model.lm_head")?;
+                if m.packed.is_some() { Some(NativeProjection::matrix(&m)?) } else { None }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let gpu_lin = c.gpu()?;
+        let mut greedy_out = [0u32; M5_BATCH_TOKENS];
+        let mut start_layer = 0usize;
+
+        while start_layer < n_layers {
+            let slabs = rows[0].0.sync_expert_tables(c, start_layer)?;
+            let mut descs = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                descs.push(rows[0].0.build_layer_desc(c, l)?);
+            }
+            for s in 0..seq_count {
+                spans[s].restore_gdp_snap_idx = if start_layer == 0 {
+                    restore_slots[s].take().map_or(0, |idx| (idx + 1) as u32)
+                } else {
+                    0
+                };
+            }
+            let run_cfg = M5RunConfig {
+                hidden: hidden as u32,
+                expert_bits,
+                eps: cfg.eps,
+                max_forget: cfg.max_forget,
+                clamp_scale: cfg.clamp,
+                routed_scale: cfg.scale,
+                heads: cfg.heads as u32,
+                dim: cfg.dim as u32,
+                idx_heads: idx_heads as u32,
+                idx_dim: idx_dim as u32,
+                idx_topk: cfg.index_topk as u32,
+                idx_eps: cfg.idx_eps,
+                linear_heads: cfg.linear_heads as u32,
+                dk: cfg.dk as u32,
+                dv: cfg.dv as u32,
+                steps: cfg.steps as u32,
+                kernel_size: cfg.kernel as u32,
+                channels: cfg.channels() as u32,
+                experts: cfg.experts as u32,
+                top_k: cfg.top_k as u32,
+                latent: cfg.latent as u32,
+                moe_inter: moe_inter as u32,
+                dense_inter: dense_inter as u32,
+                base_pos: spans[0].base_pos,
+                kv_fp16: u32::from(c.kv_fp16()),
+                readout_aux_buf: readout_aux_ptr,
+                readout_logit_off,
+                readout_norm_off,
+                lm_head: lm_head_proj.unwrap_or_else(NativeProjection::zeroed),
+                do_readout: u32::from(do_readout),
+                do_greedy: u32::from(lm_head_proj.is_some()),
+                greedy_last_only: 0,
+                record_gdp_snaps: u32::from(record_gdp_snaps),
+                restore_gdp_snap_idx: 0,
+            };
+
+            let mut error = [0u8; 4096];
+            let ok = unsafe {
+                emlx_mistral5_forward_batch(
+                    gpu_lin.handle_ptr(),
+                    &run_cfg,
+                    descs.as_ptr(),
+                    start_layer,
+                    n_layers,
+                    spans.as_ptr(),
+                    seq_count,
+                    seq_state_bufs.as_mut_ptr(),
+                    seq_idx_k_bufs.as_mut_ptr(),
+                    seq_snap_bufs.as_mut_ptr(),
+                    streams_buf.as_mut_ptr(),
+                    count,
+                    slabs.as_ptr(),
+                    slabs.len(),
+                    status_buf.as_mut_ptr(),
+                    ids_buf.as_mut_ptr(),
+                    if do_readout { final_buf.as_mut_ptr() } else { ptr::null_mut() },
+                    greedy_out.as_mut_ptr(),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            // Always publish any newly allocated/grown per-sequence state/snap pointers back to Rust
+            // before returning so buffers are never leaked and rollback snapshots remain valid on error.
+            for (s, (gpu, _, _)) in rows.iter_mut().enumerate() {
+                for l in 0..n_layers {
+                    let sl = s * n_layers + l;
+                    gpu.layers[l].state_buf = seq_state_bufs[sl];
+                    gpu.layers[l].idx_k_buf = seq_idx_k_bufs[sl];
+                    gpu.layers[l].snap_buf = seq_snap_bufs[sl];
+                }
+            }
+            if !ok {
+                return Err(metal_error(&error));
+            }
+
+            let mut miss_layer: Option<usize> = None;
+            for l in start_layer..n_layers {
+                let st = status_buf[l];
+                if (st & 4) != 0 {
+                    return Err(format!("non-finite MoE router logits at Mistral 5 layer {l}"));
+                }
+                if (st & 1) != 0 {
+                    miss_layer = Some(l);
+                    break;
+                }
+                if (st & 2) != 0 {
+                    break;
+                }
+                if let Some(et) = &rows[0].0.layers[l].experts {
+                    let ids = &ids_buf[l * slots..(l + 1) * slots];
+                    c.touch_experts_2(&et.switch_names, ids)?;
+                }
+            }
+
+            if let Some(ml) = miss_layer {
+                let et = rows[0].0.layers[ml].experts.as_ref().ok_or("miss on non-MoE layer")?;
+                let raw_ids = &ids_buf[ml * slots..(ml + 1) * slots];
+                let mut seen = [0u64; 8];
+                let mut unique = Vec::with_capacity(slots);
+                for &id in raw_ids {
+                    let idx = id as usize;
+                    if idx >= cfg.experts {
+                        return Err(format!("invalid Mistral 5 expert id {id} at layer {ml}"));
+                    }
+                    let word = &mut seen[idx >> 6];
+                    let bit = 1u64 << (idx & 63);
+                    if (*word & bit) == 0 {
+                        *word |= bit;
+                        unique.push(id);
+                    }
+                }
+                let loaded = c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?;
+                if !loaded {
+                    return Err(format!(
+                        "Mistral 5 expert cache too small to hold {} active experts at layer {ml}",
+                        unique.len()
+                    ));
+                }
+                start_layer = ml;
+                continue;
+            }
+            break;
+        }
+
+        Ok((final_buf, greedy_out, lm_head_proj.is_some()))
     }
 
     fn run_mtp_batch(
