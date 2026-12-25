@@ -947,3 +947,363 @@ fn mistral5_gpu_2bit_and_3bit_moe_match_host_oracle_across_decode_and_prefill() 
         assert!(err_pfs1 < 2e-2, "Mistral 5 {expert_bits}-bit GPU prefill continuation mismatch: err={err_pfs1}");
     }
 }
+
+#[test]
+fn mistral5_batched_scheduler_and_mtp_verify_match_serial_oracle() {
+    use inferrax::scheduler::Scheduler;
+    use std::collections::HashMap;
+
+    // Build a 2-layer hybrid GDP (linear_attention) + MQA (full_attention) + affine 3-bit MoE +
+    // built-in MXFP4 MTP fixture so cross-request batching exercises GDP state & rollback snapshot
+    // isolation, MQA KV cache isolation, cross-sequence moe_group expert sharing, and both
+    // F32-embed and Q8-embed fused batched MTP chains simultaneously.
+    fn build_batched_m5_fixture(vocab: usize, q8_embed: bool) -> Fixture {
+        let f = Fixture::new();
+        let hidden = 512usize;
+        let heads = 16usize;
+        let dim = 256usize;
+        let experts = 8usize;
+        let top_k = 2usize;
+        let latent = 256usize;
+        let moe_inter = 512usize;
+        let dense_inter = 512usize;
+        let linear_heads = 4usize;
+        let dk = 128usize;
+        let dv = 64usize;
+        let steps = 3usize;
+        let kernel = 4usize;
+
+        let mut qcfg = serde_json::Map::new();
+        qcfg.insert("bits".into(), json!(8));
+        qcfg.insert("group_size".into(), json!(64));
+        qcfg.insert("mode".into(), json!("affine"));
+        for li in 0..2 {
+            for p in ["w1", "w2"] {
+                qcfg.insert(
+                    format!("language_model.model.layers.{li}.mlp.switch_mlp.{p}"),
+                    json!({"bits": 3, "group_size": 64, "mode": "affine"}),
+                );
+            }
+        }
+        for p in ["w1", "w2"] {
+            qcfg.insert(
+                format!("language_model.mtp.layers.0.mlp.switch_mlp.{p}"),
+                json!({"bits": 4, "group_size": 32, "mode": "mxfp4"}),
+            );
+        }
+        f.json("config.json", json!({
+            "quantization": Value::Object(qcfg),
+            "text_config": {
+                "model_type": "mistral_large5",
+                "hidden_size": hidden,
+                "vocab_size": vocab,
+                "num_hidden_layers": 2,
+                "layer_types": ["linear_attention", "full_attention"],
+                "ffn_layer_types": ["moe", "moe"],
+                "head_dim": dim,
+                "v_head_dim": dim,
+                "num_attention_heads": heads,
+                "num_key_value_heads": 1,
+                "tie_word_embeddings": false,
+                "num_residual_streams": 3,
+                "wide_residual_max_forget": 0.5,
+                "rms_norm_eps": 1e-6,
+                "index_topk": 128,
+                "linear_num_key_heads": linear_heads,
+                "linear_num_value_heads": linear_heads,
+                "linear_key_head_dim": dk,
+                "linear_value_head_dim": dv,
+                "linear_num_householder": steps,
+                "linear_conv_kernel_dim": kernel,
+                "scoring_func": "sigmoid",
+                "router_bias_space": "score",
+                "norm_topk_prob": true,
+                "use_load_balancing_bias": true,
+                "n_shared_experts": 1,
+                "activation_tanh_clamp_scale": 16.0,
+                "n_routed_experts": experts,
+                "num_experts_per_tok": top_k,
+                "moe_latent_size": latent,
+                "moe_intermediate_size": moe_inter,
+                "intermediate_size": dense_inter,
+                "routed_scaling_factor": 1.25
+            }
+        }));
+
+        struct Builder {
+            header: serde_json::Map<String, Value>,
+            bytes: Vec<u8>,
+        }
+        impl Builder {
+            fn add_raw(&mut self, name: &str, dtype: &str, shape: &[usize], raw: &[u8]) {
+                let start = self.bytes.len();
+                self.bytes.extend_from_slice(raw);
+                self.header.insert(
+                    format!("language_model.{name}"),
+                    json!({"dtype": dtype, "shape": shape, "data_offsets": [start, self.bytes.len()]}),
+                );
+            }
+            fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+                let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.add_raw(name, "F32", shape, &raw);
+            }
+            fn add_bf16(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+                let raw: Vec<u8> = vals
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                self.add_raw(name, "BF16", shape, &raw);
+            }
+            fn add_q8(&mut self, base: &str, rows: usize, cols: usize, seed: usize) {
+                let groups = cols / 64;
+                let codes: Vec<u8> = (0..rows * cols)
+                    .map(|i| ((i.wrapping_mul(17 + seed) ^ (i / 31) ^ (seed * 29)) & 0xff) as u8)
+                    .collect();
+                let scales: Vec<u8> = (0..rows * groups)
+                    .flat_map(|g| ((0x3900u16 + ((g + seed) % 7) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                let biases: Vec<u8> = (0..rows * groups)
+                    .flat_map(|g| ((0xbb00u16 + ((g + seed) % 5) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                self.add_raw(&format!("{base}.weight"), "U32", &[rows, cols / 4], &codes);
+                self.add_raw(&format!("{base}.scales"), "BF16", &[rows, groups], &scales);
+                self.add_raw(&format!("{base}.biases"), "BF16", &[rows, groups], &biases);
+            }
+            fn add_affine3(&mut self, base: &str, experts: usize, rows: usize, cols: usize, seed: usize) {
+                let row_words = (cols / 32) * 3;
+                let row_bytes = row_words * 4;
+                let groups = cols / 64;
+                let mut codes = vec![0u8; experts * rows * row_bytes];
+                for e in 0..experts {
+                    let s = (e * 41 + seed * 19 + 26) as u8;
+                    for (j, byte) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                        *byte = s.wrapping_add((j.wrapping_mul(13) ^ (j / 17)) as u8);
+                    }
+                }
+                let scales: Vec<u8> = (0..experts * rows * groups)
+                    .flat_map(|g| ((0x3a40u16 + ((g + seed * 3) % 7) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                let biases: Vec<u8> = (0..experts * rows * groups)
+                    .flat_map(|g| ((0xbc00u16 + ((g + seed * 5) % 5) as u16 * 8) as u16).to_le_bytes())
+                    .collect();
+                self.add_raw(&format!("{base}.weight"), "U32", &[experts, rows, row_words], &codes);
+                self.add_raw(&format!("{base}.scales"), "BF16", &[experts, rows, groups], &scales);
+                self.add_raw(&format!("{base}.biases"), "BF16", &[experts, rows, groups], &biases);
+            }
+            fn add_mxfp4(&mut self, base: &str, experts: usize, rows: usize, cols: usize, seed: usize) {
+                let row_words = cols / 8;
+                let row_bytes = row_words * 4;
+                let groups = cols / 32;
+                let mut codes = vec![0u8; experts * rows * row_bytes];
+                for e in 0..experts {
+                    let s = (e * 37 + seed * 19 + 5) as u8;
+                    for (j, byte) in codes[e * rows * row_bytes..(e + 1) * rows * row_bytes].iter_mut().enumerate() {
+                        *byte = s.wrapping_add((j.wrapping_mul(13) ^ (j / 11)) as u8);
+                    }
+                }
+                let scales: Vec<u8> = (0..experts * rows * groups)
+                    .map(|g| 121u8 + ((g + seed * 3) % 3) as u8)
+                    .collect();
+                self.add_raw(&format!("{base}.weight"), "U32", &[experts, rows, row_words], &codes);
+                self.add_raw(&format!("{base}.scales"), "U8", &[experts, rows, groups], &scales);
+            }
+        }
+
+        let mut b = Builder { header: serde_json::Map::new(), bytes: Vec::new() };
+        if q8_embed {
+            b.add_q8("model.embed_tokens", vocab, hidden, 9);
+        } else {
+            let emb: Vec<f32> = (0..vocab * hidden)
+                .map(|i| {
+                    let tok = i / hidden;
+                    let c = i % hidden;
+                    let sgn = if (tok * 5 + c) % 3 == 0 { -1.0 } else { 1.0 };
+                    sgn * (((tok * 13 + c * 7) % 11 + 1) as f32) * 0.05
+                })
+                .collect();
+            b.add_f32("model.embed_tokens.weight", &[vocab, hidden], &emb);
+        }
+        b.add_q8("lm_head", vocab, hidden, 1);
+        b.add_f32("model.norm.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("model.wide_residual_readout.read_logit", &[3], &[0.1, -0.2, 0.3]);
+
+        let router_biases = [0.02f32, -0.01, 0.03, -0.02, 0.01, 0.0, -0.03, 0.015];
+        for li in 0..2 {
+            let l = format!("model.layers.{li}");
+            for r in ["attention", "ffn"] {
+                for op in ["read", "write", "retention"] {
+                    b.add_f32(&format!("{l}.{r}_wide_residual.{op}_logit"), &[3], &[0.05, -0.1, 0.15]);
+                }
+            }
+            b.add_f32(&format!("{l}.input_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+            b.add_f32(&format!("{l}.post_attention_layernorm.weight"), &[hidden], &vec![1.0; hidden]);
+            if li == 0 {
+                let channels = linear_heads * (dk + steps * (dk + dv));
+                let gate_out = linear_heads * dv;
+                b.add_q8(&format!("{l}.self_attn.wqkv_gate"), channels + gate_out, hidden, 10 + li);
+                let beta_w: Vec<f32> = (0..linear_heads * (1 + steps) * hidden)
+                    .map(|i| (((i * 19 + li * 7) % 13) as f32 - 6.0) * 0.01)
+                    .collect();
+                b.add_bf16(&format!("{l}.self_attn.w_decay_beta.weight"), &[linear_heads * (1 + steps), hidden], &beta_w);
+                let conv: Vec<f32> = (0..channels * kernel)
+                    .map(|i| (((i * 11 + 3) % 9) as f32 - 4.0) * 0.05)
+                    .collect();
+                b.add_f32(&format!("{l}.self_attn.conv1d.weight"), &[channels, kernel, 1], &conv);
+                b.add_f32(&format!("{l}.self_attn.A_log"), &[linear_heads], &vec![0.5; linear_heads]);
+                b.add_f32(&format!("{l}.self_attn.dt_bias"), &[linear_heads], &vec![0.0; linear_heads]);
+                b.add_f32(&format!("{l}.self_attn.o_norm.weight"), &[gate_out], &vec![1.0; gate_out]);
+                b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, gate_out, 20 + li);
+            } else {
+                b.add_q8(&format!("{l}.self_attn.qkv_proj"), (heads + 2) * dim, hidden, 2 + li);
+                b.add_q8(&format!("{l}.self_attn.o_proj"), hidden, heads * dim, 3 + li);
+            }
+            b.add_f32(&format!("{l}.mlp.shortcut_norm.weight"), &[hidden], &vec![1.0; hidden]);
+            b.add_f32(&format!("{l}.mlp.routed_expert_norm.weight"), &[latent], &vec![1.0; latent]);
+            b.add_f32(&format!("{l}.mlp.shortcut_wide_residual.read_logit"), &[3], &[0.0, 0.2, -0.1]);
+            let gate_w: Vec<f32> = (0..experts * hidden)
+                .map(|i| ((((i / hidden * 37 + (i % hidden) * 11) % 19) as f32) - 9.0) * 0.01)
+                .collect();
+            b.add_bf16(&format!("{l}.mlp.gate.weight"), &[experts, hidden], &gate_w);
+            b.add_f32(&format!("{l}.mlp.router_biases"), &[experts], &router_biases);
+            b.add_q8(&format!("{l}.mlp.routed_expert_down_proj"), latent, hidden, 4 + li);
+            b.add_q8(&format!("{l}.mlp.routed_expert_up_proj"), hidden, latent, 5 + li);
+            b.add_q8(&format!("{l}.mlp.shared_experts.w1"), dense_inter, hidden, 6 + li);
+            b.add_q8(&format!("{l}.mlp.shared_experts.w2"), hidden, dense_inter, 7 + li);
+            b.add_affine3(&format!("{l}.mlp.switch_mlp.w1"), experts, moe_inter, latent, li);
+            b.add_affine3(&format!("{l}.mlp.switch_mlp.w2"), experts, latent, moe_inter, 1 + li);
+        }
+
+        // Built-in MTP layer (with shortcut_norm).
+        b.add_f32("mtp.norm_e.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("mtp.norm_h.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("mtp.norm.weight", &[hidden], &vec![1.0; hidden]);
+        let eagle_w: Vec<f32> = (0..hidden * (2 * hidden))
+            .map(|i| (((i * 13 + 5) % 17) as f32 - 8.0) * 0.005)
+            .collect();
+        b.add_bf16("mtp.eagle_linear.weight", &[hidden, 2 * hidden], &eagle_w);
+        b.add_f32("mtp.layers.0.input_layernorm.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("mtp.layers.0.post_attention_layernorm.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("mtp.layers.0.mlp.shortcut_norm.weight", &[hidden], &vec![1.0; hidden]);
+        b.add_f32("mtp.layers.0.mlp.routed_expert_norm.weight", &[latent], &vec![1.0; latent]);
+        b.add_q8("mtp.layers.0.self_attn.qkv_proj", (heads + 2) * dim, hidden, 30);
+        b.add_q8("mtp.layers.0.self_attn.o_proj", hidden, heads * dim, 31);
+        let mtp_gate_w: Vec<f32> = (0..experts * hidden)
+            .map(|i| (((i * 23 + 3) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        b.add_bf16("mtp.layers.0.mlp.gate.weight", &[experts, hidden], &mtp_gate_w);
+        b.add_f32("mtp.layers.0.mlp.router_biases", &[experts], &router_biases);
+        b.add_q8("mtp.layers.0.mlp.routed_expert_down_proj", latent, hidden, 32);
+        b.add_q8("mtp.layers.0.mlp.routed_expert_up_proj", hidden, latent, 33);
+        b.add_q8("mtp.layers.0.mlp.shared_experts.w1", dense_inter, hidden, 34);
+        b.add_q8("mtp.layers.0.mlp.shared_experts.w2", hidden, dense_inter, 35);
+        b.add_mxfp4("mtp.layers.0.mlp.switch_mlp.w1", experts, moe_inter, latent, 40);
+        b.add_mxfp4("mtp.layers.0.mlp.switch_mlp.w2", experts, latent, moe_inter, 41);
+
+        f.shard("model.safetensors", Value::Object(b.header), &b.bytes);
+        f
+    }
+
+    let prompts: Vec<(&str, Vec<u32>, usize)> = vec![
+        ("seq-0", (0..5).map(|i| (i * 11 + 3) % 128).collect(), 6),
+        ("seq-1", (0..9).map(|i| (i * 7 + 19) % 128).collect(), 12),
+        ("seq-2", (0..7).map(|i| (i * 13 + 41) % 128).collect(), 8),
+        ("seq-3", (0..11).map(|i| (i * 5 + 67) % 128).collect(), 14),
+        ("seq-4", (0..6).map(|i| (i * 17 + 23) % 128).collect(), 9),
+    ];
+
+    for (label, vocab, q8_embed) in [("f32-embed", 128usize, false), ("q8-embed-chain", 256usize, true)] {
+        let f = build_batched_m5_fixture(vocab, q8_embed);
+        let mut gpu_ckpt = f.open().unwrap();
+        gpu_ckpt.set_shared_cache_bytes(256 << 20);
+        gpu_ckpt.set_expert_cache_bytes(128 << 20).unwrap();
+        gpu_ckpt.preflight_expert_slab().unwrap();
+        assert!(gpu_ckpt.has_mistral5_mtp(), "{label}: expected built-in MTP");
+
+        // 1. Independent serial greedy reference for each sequence.
+        let mut expected: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (id, prompt, max_new) in &prompts {
+            let mut dec = gpu_ckpt.decoder().unwrap();
+            dec.advance(&prompt[..prompt.len() - 1]).unwrap();
+            let mut logits = dec.step(*prompt.last().unwrap()).unwrap();
+            let mut out = Vec::with_capacity(*max_new);
+            for _ in 0..*max_new {
+                let tok = inferrax::greedy_token(&logits).unwrap();
+                out.push(tok);
+                if out.len() < *max_new {
+                    logits = dec.step(tok).unwrap();
+                }
+            }
+            expected.insert(*id, out);
+        }
+
+        // 2. Plain batched decode (lookahead=0) with staggered completion & mid-flight arrival.
+        if !q8_embed {
+            let mut sched_plain = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 0).unwrap();
+            for (id, prompt, max_new) in &prompts[..4] {
+                sched_plain.submit(*id, prompt.clone(), *max_new).unwrap();
+            }
+            let mut got_plain: HashMap<String, Vec<u32>> = HashMap::new();
+            let mut ticks = 0usize;
+            let mut submitted_late = false;
+            while !sched_plain.is_empty() {
+                for ev in sched_plain.tick().unwrap() {
+                    if let Some(err) = ev.error {
+                        panic!("{label} plain batched scheduler error for {}: {err}", ev.id);
+                    }
+                    if let Some(tok) = ev.token {
+                        got_plain.entry(ev.id).or_default().push(tok);
+                    }
+                }
+                ticks += 1;
+                if !submitted_late && ticks == 3 {
+                    let (id, prompt, max_new) = &prompts[4];
+                    sched_plain.submit(*id, prompt.clone(), *max_new).unwrap();
+                    submitted_late = true;
+                }
+            }
+            for (id, _, _) in &prompts {
+                assert_eq!(
+                    got_plain.get(*id).map(Vec::as_slice),
+                    Some(expected[*id].as_slice()),
+                    "{label}: plain batched Mistral 5 diverged for {id}"
+                );
+            }
+        }
+
+        // 3. Concurrent speculative verify + batched MTP chain (lookahead=3) with GDP rollback.
+        let mut sched_mtp = Scheduler::with_lookahead(&gpu_ckpt, 4, 256, 3).unwrap();
+        for (id, prompt, max_new) in &prompts[..4] {
+            sched_mtp.submit(*id, prompt.clone(), *max_new).unwrap();
+        }
+        let mut got_mtp: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut ticks = 0usize;
+        let mut submitted_late = false;
+        while !sched_mtp.is_empty() {
+            for ev in sched_mtp.tick().unwrap() {
+                if let Some(err) = ev.error {
+                    panic!("{label} MTP batched scheduler error for {}: {err}", ev.id);
+                }
+                if let Some(tok) = ev.token {
+                    got_mtp.entry(ev.id).or_default().push(tok);
+                }
+            }
+            ticks += 1;
+            if !submitted_late && ticks == 3 {
+                let (id, prompt, max_new) = &prompts[4];
+                sched_mtp.submit(*id, prompt.clone(), *max_new).unwrap();
+                submitted_late = true;
+            }
+        }
+        for (id, _, _) in &prompts {
+            assert_eq!(
+                got_mtp.get(*id).map(Vec::as_slice),
+                Some(expected[*id].as_slice()),
+                "{label}: MTP batched Mistral 5 diverged for {id}"
+            );
+        }
+        assert!(
+            sched_mtp.draft_stats().verified > 0,
+            "{label}: expected concurrent Mistral 5 MTP scheduler to verify draft tokens"
+        );
+    }
+}
