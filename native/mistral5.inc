@@ -43,6 +43,11 @@ typedef struct {
     id<MTLComputePipelineState> q8_k4[8];
     id<MTLComputePipelineState> bf16_k4[8];
     id<MTLComputePipelineState> bf16_pairs[8];
+    // Optional Metal 4.1 NAX pipelines for count >= 5 batched Q8 projections (1 weight read per batch).
+    id<MTLComputePipelineState> nax_q8_16x64;
+    id<MTLComputePipelineState> cast_f32_to_f16;
+    id<MTLComputePipelineState> m5_clamp_f32;
+    id<MTLComputePipelineState> m5_clamp_f32_to_f16;
 } M5Pipelines;
 
 @interface EmlxM5State : NSObject {
@@ -140,6 +145,12 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
             }
             tileDst[k][t] = pso;
         }
+    }
+    if (linear->has_metal41) {
+        st->p.nax_q8_16x64 = quant_get_pso(linear, @"quant_nax_int8_g64_hyb_16x64", 0, false);
+        st->p.cast_f32_to_f16 = quant_get_pso(linear, @"quant_cast_f32_to_f16", 0, false);
+        st->p.m5_clamp_f32 = quant_get_pso(linear, @"quant_apply_m5_clamp_f32", 0, false);
+        st->p.m5_clamp_f32_to_f16 = quant_get_pso(linear, @"quant_apply_m5_clamp_f32_to_f16", 0, false);
     }
     linear->m5 = st;
     return st;
@@ -383,6 +394,108 @@ static bool m5_encode_q8(EmlxLinear *linear, const M5Pipelines *p, id<MTLCompute
     return true;
 }
 
+static inline bool m5_can_use_nax_q8(const M5Pipelines *p, const Projection *job,
+                                     size_t count, float clamp_scale) {
+    return count >= 5u && count <= 16u &&
+           job->layout.quant_fmt == 0u &&
+           job->layout.bits == 8u && job->layout.group == 64u && job->layout.format == 2u &&
+           job->rows >= 2048u && job->layout.cols >= 1024u && (job->layout.cols % 64u) == 0u &&
+           p->nax_q8_16x64 != nil && p->cast_f32_to_f16 != nil &&
+           (clamp_scale == 0.0f || p->m5_clamp_f32 != nil);
+}
+
+static inline void m5_encode_cast_f16(EmlxLinear *linear, const M5Pipelines *p,
+                                      id<MTLComputeCommandEncoder> enc,
+                                      size_t src_off, size_t dst_off, size_t elems) {
+    uint32_t n = (uint32_t)elems;
+    [enc setComputePipelineState:p->cast_f32_to_f16];
+    [enc setBuffer:linear->staging offset:src_off atIndex:0];
+    [enc setBuffer:linear->staging offset:dst_off atIndex:1];
+    [enc setBytes:&n length:sizeof(n) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(elems, 1, 1)
+   threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, elems), 1, 1)];
+}
+
+static bool m5_encode_q8_nax_ready(EmlxLinear *linear, const M5Pipelines *p,
+                                   id<MTLComputeCommandEncoder> enc,
+                                   const Projection *job, size_t a_f16_off, size_t out_off,
+                                   size_t count) {
+    id<MTLBuffer> wb = nil;
+    size_t w_off = 0, s_off = 0, b_off = 0;
+    if (!m5_bind_proj_direct(job, &wb, &w_off, &s_off, &b_off)) return false;
+    uint32_t cols = job->layout.cols;
+    uint32_t rows = (uint32_t)job->rows;
+    QuantMatParams qp = {(uint32_t)count, rows, cols, 1u, 0u, 1u, 1.0f, 1.0f, 0u, 0.0f, 0u};
+    [enc setComputePipelineState:p->nax_q8_16x64];
+    [enc setBuffer:linear->staging offset:a_f16_off atIndex:0];
+    [enc setBuffer:wb offset:w_off atIndex:1];
+    [enc setBuffer:wb offset:s_off atIndex:2];
+    [enc setBuffer:wb offset:b_off atIndex:3];
+    [enc setBuffer:linear->staging offset:out_off atIndex:4];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+static bool m5_encode_q8_opt_nax(EmlxLinear *linear, const M5Pipelines *p,
+                                 id<MTLComputeCommandEncoder> enc,
+                                 const Projection *job, size_t in_off, size_t out_off,
+                                 size_t cast_off, size_t stop_off,
+                                 size_t count, float clamp_scale) {
+    if (job->layout.quant_fmt != 0u && cast_off != SIZE_MAX &&
+        count >= 5u && count <= 16u && job->rows >= 2048u &&
+        linear->has_metal41 && p->cast_f32_to_f16 != nil &&
+        (clamp_scale == 0.0f || p->m5_clamp_f32 != nil)) {
+        uint32_t qfmt = job->layout.quant_fmt - 1u;
+        if (job->packed && quant_nax_supported_shape(linear, qfmt, (uint32_t)job->rows, job->layout.cols)) {
+            m5_encode_cast_f16(linear, p, enc, in_off, cast_off, count * (size_t)job->layout.cols);
+            staging_barrier(linear, enc);
+            id<MTLBuffer> wb = (__bridge id<MTLBuffer>)job->packed;
+            size_t need = quant_work_bytes_needed((uint32_t)count, (uint32_t)job->rows, job->layout.cols);
+            id<MTLBuffer> work = quant_ensure_scratch(linear, need);
+            if (!encode_quant_matmul_ex(linear, enc, qfmt, 1u, 0u,
+                                        linear->staging, cast_off, wb, job->packed_offset,
+                                        linear->staging, out_off,
+                                        job->layout.cols, (uint32_t)job->rows, (uint32_t)count,
+                                        job->layout.tensor_scale,
+                                        work, 0, work ? work.length : 0, 2u, 0u, 0.0f)) {
+                return false;
+            }
+            if (clamp_scale > 0.0f) {
+                staging_barrier(linear, enc);
+                size_t total = count * job->rows;
+                uint64_t stop_addr = linear->staging.gpuAddress + (uint64_t)stop_off;
+                QuantActPostParams ap = {(uint32_t)total, clamp_scale, stop_addr};
+                [enc setComputePipelineState:p->m5_clamp_f32];
+                [enc setBuffer:linear->staging offset:out_off atIndex:0];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(total, 1, 1)
+               threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, total), 1, 1)];
+            }
+            return true;
+        }
+    }
+    if (cast_off != SIZE_MAX && m5_can_use_nax_q8(p, job, count, clamp_scale)) {
+        m5_encode_cast_f16(linear, p, enc, in_off, cast_off, count * (size_t)job->layout.cols);
+        staging_barrier(linear, enc);
+        if (!m5_encode_q8_nax_ready(linear, p, enc, job, cast_off, out_off, count)) return false;
+        if (clamp_scale > 0.0f) {
+            staging_barrier(linear, enc);
+            size_t total = count * job->rows;
+            uint64_t stop_addr = linear->staging.gpuAddress + (uint64_t)stop_off;
+            QuantActPostParams ap = {(uint32_t)total, clamp_scale, stop_addr};
+            [enc setComputePipelineState:p->m5_clamp_f32];
+            [enc setBuffer:linear->staging offset:out_off atIndex:0];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(total, 1, 1)
+           threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, total), 1, 1)];
+        }
+        return true;
+    }
+    return m5_encode_q8(linear, p, enc, job, in_off, out_off, stop_off, count, clamp_scale);
+}
+
 static bool m5_encode_bf16(EmlxLinear *linear, const M5Pipelines *p, id<MTLComputeCommandEncoder> enc,
                            const Projection *job, size_t in_off, size_t out_off, size_t stop_off,
                            size_t count) {
@@ -544,6 +657,8 @@ bool emlx_mistral5_forward_batch(void *handle,
         bool use_moe_grp = (count > 1u);
         size_t off_idx_qn = 0, off_idx_q = 0, off_idx_k = 0, off_idx_w = 0, off_idx_sc = 0, off_idx_ind = 0;
         size_t off_final_h = 0, off_logits = 0, off_winners = 0;
+        size_t off_nax_cast0 = SIZE_MAX, off_nax_cast1 = SIZE_MAX;
+        bool use_nax_batch = (count >= 5u && count <= 16u && p->nax_q8_16x64 != nil && p->cast_f32_to_f16 != nil);
         bool has_any_idx = false;
         for (size_t l = start_layer; l < layer_count; ++l) {
             if (layers[l].attn_kind == 1 && layers[l].has_indexer) { has_any_idx = true; break; }
@@ -593,6 +708,12 @@ bool emlx_mistral5_forward_batch(void *handle,
         if (ok && cfg->do_greedy) {
             ok = region(&cursor, greedy_rows * vocab, sizeof(float), limit, &off_logits) &&
                  region(&cursor, greedy_rows * vocab_tiles, 2 * sizeof(uint32_t), limit, &off_winners);
+        }
+        if (ok && use_nax_batch) {
+            size_t cast0_cols = MAX(hidden, MAX(max_mixed, max_ffn));
+            size_t cast1_cols = MAX(hidden, (size_t)cfg->latent);
+            ok = region(&cursor, count * cast0_cols, sizeof(uint16_t), limit, &off_nax_cast0) &&
+                 region(&cursor, count * cast1_cols, sizeof(uint16_t), limit, &off_nax_cast1);
         }
         if (!ok) {
             report(error, capacity, @"Mistral 5 scratch exceeds 64 MiB staging capacity");
@@ -863,7 +984,7 @@ bool emlx_mistral5_forward_batch(void *handle,
 
             // Step 3: Concurrently run Attention input projections AND MoE 3-bit w1+act!
             prof_stage(&prof, command, &encoder, ProfAttnInProj);
-            if (!m5_encode_q8(linear, p, encoder, &L->attn_in_proj, off_attn_in, off_qkv, off_stop, count, 0.0f)) {
+            if (!m5_encode_q8_opt_nax(linear, p, encoder, &L->attn_in_proj, off_attn_in, off_qkv, off_nax_cast0, off_stop, count, 0.0f)) {
                 [encoder endEncoding];
                 report(error, capacity, @"Mistral 5 attention input projection must be packed");
                 return false;
@@ -1219,16 +1340,35 @@ bool emlx_mistral5_forward_batch(void *handle,
 
             // Step 5: Attention o_proj concurrently with MoE routed_expert_up_proj!
             prof_stage(&prof, command, &encoder, ProfAttnOutProj);
-            if (!m5_encode_q8(linear, p, encoder, &L->attn_o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 attention o_proj must be packed");
-                return false;
-            }
-            if (L->ffn_kind == 2) {
-                if (!m5_encode_q8(linear, p, encoder, &L->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
+            {
+                bool o_nax = (off_nax_cast0 != SIZE_MAX) && m5_can_use_nax_q8(p, &L->attn_o_proj, count, 0.0f);
+                bool u_nax = (L->ffn_kind == 2) && (off_nax_cast1 != SIZE_MAX) && m5_can_use_nax_q8(p, &L->moe_up, count, 0.0f);
+                if (o_nax || u_nax) {
+                    if (o_nax) {
+                        m5_encode_cast_f16(linear, p, encoder, off_mixed, off_nax_cast0, count * (size_t)L->attn_o_proj.layout.cols);
+                    }
+                    if (u_nax) {
+                        m5_encode_cast_f16(linear, p, encoder, off_moe_mix, off_nax_cast1, count * (size_t)L->moe_up.layout.cols);
+                    }
+                    staging_barrier(linear, encoder);
+                }
+                bool o_ok = o_nax
+                    ? m5_encode_q8_nax_ready(linear, p, encoder, &L->attn_o_proj, off_nax_cast0, off_attn_out, count)
+                    : m5_encode_q8(linear, p, encoder, &L->attn_o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f);
+                if (!o_ok) {
                     [encoder endEncoding];
-                    report(error, capacity, @"Mistral 5 routed_expert_up_proj must be packed");
+                    report(error, capacity, @"Mistral 5 attention o_proj must be packed");
                     return false;
+                }
+                if (L->ffn_kind == 2) {
+                    bool u_ok = u_nax
+                        ? m5_encode_q8_nax_ready(linear, p, encoder, &L->moe_up, off_nax_cast1, off_routed_out, count)
+                        : m5_encode_q8(linear, p, encoder, &L->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f);
+                    if (!u_ok) {
+                        [encoder endEncoding];
+                        report(error, capacity, @"Mistral 5 routed_expert_up_proj must be packed");
+                        return false;
+                    }
                 }
             }
             staging_barrier(linear, encoder);
@@ -1269,17 +1409,47 @@ bool emlx_mistral5_forward_batch(void *handle,
                 staging_barrier(linear, encoder);
             }
             prof_stage(&prof, command, &encoder, ProfHcDownMlp);
-            if (!m5_encode_q8(linear, p, encoder, &L->ffn_w1, off_ffn_in, off_dense_h, off_stop, count, cfg->clamp_scale)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 FFN w1 must be packed");
-                return false;
-            }
-            staging_barrier(linear, encoder);
-            prof_stage(&prof, command, &encoder, ProfHcUpMlp);
-            if (!m5_encode_q8(linear, p, encoder, &L->ffn_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 FFN w2 must be packed");
-                return false;
+            bool w1_nax = (off_nax_cast0 != SIZE_MAX) && m5_can_use_nax_q8(p, &L->ffn_w1, count, cfg->clamp_scale);
+            bool w2_nax = (off_nax_cast0 != SIZE_MAX) && m5_can_use_nax_q8(p, &L->ffn_w2, count, 0.0f);
+            if (w1_nax && w2_nax && cfg->clamp_scale > 0.0f && p->m5_clamp_f32_to_f16 != nil) {
+                // Fused NAX FFN: cast ffn_in->f16 -> w1 NAX -> clamp_f32_to_f16 -> w2 NAX (1 weight read each!)
+                m5_encode_cast_f16(linear, p, encoder, off_ffn_in, off_nax_cast0, count * (size_t)L->ffn_w1.layout.cols);
+                staging_barrier(linear, encoder);
+                if (!m5_encode_q8_nax_ready(linear, p, encoder, &L->ffn_w1, off_nax_cast0, off_dense_h, count)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 FFN w1 must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+                size_t total = count * L->ffn_w1.rows;
+                uint64_t stop_addr = linear->staging.gpuAddress + (uint64_t)off_stop;
+                QuantActPostParams ap = {(uint32_t)total, cfg->clamp_scale, stop_addr};
+                [encoder setComputePipelineState:p->m5_clamp_f32_to_f16];
+                [encoder setBuffer:linear->staging offset:off_dense_h atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_nax_cast0 atIndex:1];
+                [encoder setBytes:&ap length:sizeof(ap) atIndex:2];
+                [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, total), 1, 1)];
+                staging_barrier(linear, encoder);
+                prof_stage(&prof, command, &encoder, ProfHcUpMlp);
+                if (!m5_encode_q8_nax_ready(linear, p, encoder, &L->ffn_w2, off_nax_cast0, off_ffn_out, count)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 FFN w2 must be packed");
+                    return false;
+                }
+            } else {
+                if (!m5_encode_q8_opt_nax(linear, p, encoder, &L->ffn_w1, off_ffn_in, off_dense_h, off_nax_cast0, off_stop, count, cfg->clamp_scale)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 FFN w1 must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+                prof_stage(&prof, command, &encoder, ProfHcUpMlp);
+                if (!m5_encode_q8_opt_nax(linear, p, encoder, &L->ffn_w2, off_dense_h, off_ffn_out, off_nax_cast0, off_stop, count, 0.0f)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 FFN w2 must be packed");
+                    return false;
+                }
             }
             staging_barrier(linear, encoder);
             {
@@ -1321,7 +1491,7 @@ bool emlx_mistral5_forward_batch(void *handle,
                 size_t head_in_off = cfg->greedy_last_only
                     ? (off_final_h + (count - 1u) * hidden * sizeof(float))
                     : off_final_h;
-                if (!m5_encode_q8(linear, p, encoder, &cfg->lm_head, head_in_off, off_logits, off_stop, greedy_rows, 0.0f)) {
+                if (!m5_encode_q8_opt_nax(linear, p, encoder, &cfg->lm_head, head_in_off, off_logits, off_nax_cast0, off_stop, greedy_rows, 0.0f)) {
                     [encoder endEncoding];
                     report(error, capacity, @"Mistral 5 lm_head must be packed");
                     return false;
