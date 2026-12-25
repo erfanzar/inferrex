@@ -102,8 +102,8 @@ struct VisionGemmParams {
     // act_mode: 0 = store, 1 = gelu_tanh, 2 = gelu_erf, 3 = add_residual into y, 4 = add_extra (y = out + extra)
 };
 
-// Portable Metal 3.2/4.0/4.1 simdgroup_matrix 32x32x32 GEMM: Y[M,N] = X[M,K] @ W[N,K]^T + bias[N].
-// Grid: ((N + 31)/32, (M + 31)/32, 1), threads: (128, 1, 1) (4 simdgroups, each owns 16x16).
+// Portable Metal 3.2/4.0/4.1 simdgroup_matrix 64x64x32 GEMM: Y[M,N] = X[M,K] @ W[N,K]^T + bias[N].
+// Grid: ((N + 63)/64, (M + 63)/64, 1), threads: (128, 1, 1) (4 simdgroups, each owns 32x32).
 kernel void vision_gemm_bias(device const float *x [[buffer(0)]],
                              device const uchar *w [[buffer(1)]],
                              device const uchar *b [[buffer(2)]],
@@ -112,29 +112,30 @@ kernel void vision_gemm_bias(device const float *x [[buffer(0)]],
                              constant VisionGemmParams &p [[buffer(5)]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
                              uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint n0 = tgid.x * 32u;
-    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * 64u;
     if (n0 >= p.n || m0 >= p.m) return;
 
-    threadgroup half A_tg[32 * 32];
-    threadgroup half W_tg[32 * 32];
-    threadgroup float C_tg[32 * 32];
+    threadgroup half A_tg[64 * 32];
+    threadgroup half W_tg[64 * 32];
+    threadgroup float C_tg[4 * 256]; // per-simdgroup 8x32 staging strip
 
-    simdgroup_float8x8 acc[2][2];
+    simdgroup_float8x8 acc[4][4];
     #pragma clang loop unroll(full)
-    for (uint im = 0; im < 2u; ++im) {
+    for (uint im = 0; im < 4u; ++im) {
         #pragma clang loop unroll(full)
-        for (uint in = 0; in < 2u; ++in) {
+        for (uint in = 0; in < 4u; ++in) {
             acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
 
-    uint sg_m = (sg >> 1) * 16u;
-    uint sg_n = (sg & 1u) * 16u;
+    uint sg_m = (sg >> 1) * 32u;
+    uint sg_n = (sg & 1u) * 32u;
 
     for (uint k0 = 0; k0 < p.k; k0 += 32u) {
-        for (uint idx = tid; idx < 1024u; idx += 128u) {
+        for (uint idx = tid; idx < 2048u; idx += 128u) {
             uint r = idx >> 5;
             uint c = idx & 31u;
             uint gm = m0 + r;
@@ -147,49 +148,58 @@ kernel void vision_gemm_bias(device const float *x [[buffer(0)]],
 
         #pragma clang loop unroll(full)
         for (uint kk = 0; kk < 32u; kk += 8u) {
-            simdgroup_half8x8 am[2], bm[2];
-            simdgroup_load(am[0], A_tg + (sg_m + 0u) * 32u + kk, 32u);
-            simdgroup_load(am[1], A_tg + (sg_m + 8u) * 32u + kk, 32u);
-            simdgroup_load(bm[0], W_tg + (sg_n + 0u) * 32u + kk, 32u, ulong2(0, 0), true);
-            simdgroup_load(bm[1], W_tg + (sg_n + 8u) * 32u + kk, 32u, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc[0][0], am[0], bm[0], acc[0][0]);
-            simdgroup_multiply_accumulate(acc[0][1], am[0], bm[1], acc[0][1]);
-            simdgroup_multiply_accumulate(acc[1][0], am[1], bm[0], acc[1][0]);
-            simdgroup_multiply_accumulate(acc[1][1], am[1], bm[1], acc[1][1]);
+            simdgroup_half8x8 am[4], bm[4];
+            #pragma clang loop unroll(full)
+            for (uint im = 0; im < 4u; ++im) {
+                simdgroup_load(am[im], A_tg + (sg_m + im * 8u) * 32u + kk, 32u);
+            }
+            #pragma clang loop unroll(full)
+            for (uint in = 0; in < 4u; ++in) {
+                simdgroup_load(bm[in], W_tg + (sg_n + in * 8u) * 32u + kk, 32u, ulong2(0, 0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (uint im = 0; im < 4u; ++im) {
+                #pragma clang loop unroll(full)
+                for (uint in = 0; in < 4u; ++in) {
+                    simdgroup_multiply_accumulate(acc[im][in], am[im], bm[in], acc[im][in]);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    threadgroup float *c_sg = C_tg + sg * 256u;
     #pragma clang loop unroll(full)
-    for (uint im = 0; im < 2u; ++im) {
+    for (uint im = 0; im < 4u; ++im) {
         #pragma clang loop unroll(full)
-        for (uint in = 0; in < 2u; ++in) {
-            simdgroup_store(acc[im][in], C_tg + (sg_m + im * 8u) * 32u + (sg_n + in * 8u), 32u);
+        for (uint in = 0; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], c_sg + in * 8u, 32u);
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
-        uint r = idx >> 5;
-        uint c = idx & 31u;
-        uint gm = m0 + r;
-        uint gn = n0 + c;
-        if (gm < p.m && gn < p.n) {
-            float v = C_tg[idx];
-            if (p.has_bias) v += v_read_val(b, gn, p.b_dtype);
-            ulong off = ulong(gm) * p.n + gn;
-            if (p.act_mode == 1u) {
-                y[off] = v_gelu_tanh(v);
-            } else if (p.act_mode == 2u) {
-                y[off] = v_gelu_erf(v);
-            } else if (p.act_mode == 3u) {
-                y[off] += v;
-            } else if (p.act_mode == 4u) {
-                y[off] = v + extra[off];
-            } else {
-                y[off] = v;
+        for (uint idx = lane; idx < 256u; idx += 32u) {
+            uint r = idx >> 5;
+            uint c = idx & 31u;
+            uint gm = m0 + sg_m + im * 8u + r;
+            uint gn = n0 + sg_n + c;
+            if (gm < p.m && gn < p.n) {
+                float v = c_sg[idx];
+                if (p.has_bias) v += v_read_val(b, gn, p.b_dtype);
+                ulong off = ulong(gm) * p.n + gn;
+                if (p.act_mode == 1u) {
+                    y[off] = v_gelu_tanh(v);
+                } else if (p.act_mode == 2u) {
+                    y[off] = v_gelu_erf(v);
+                } else if (p.act_mode == 3u) {
+                    y[off] += v;
+                } else if (p.act_mode == 4u) {
+                    y[off] = v + extra[off];
+                } else {
+                    y[off] = v;
+                }
             }
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -227,9 +237,10 @@ kernel void vision_rope_qk(device float *qkv [[buffer(0)]],
     }
 }
 
-// Bidirectional segmented online-softmax FlashAttention over qkv [seq_len, 3, heads, head_dim]
-// -> out [seq_len, heads, head_dim] (head_dim <= 128).
-// Grid: (seq_len, heads, 1), threads: (128, 1, 1) (4 simdgroups).
+// Tiled 32x32 bidirectional segmented online-softmax FlashAttention using simdgroup_matrix
+// over qkv [seq_len, 3, heads, head_dim] -> out [seq_len, heads, head_dim] (head_dim <= 128).
+// Compile-time unrolled N_DT = 16 keeps `o_acc[16]` 100% in registers (zero stack spill!).
+// Grid: ((seq_len + 31)/32, heads, 1), threads: (128, 1, 1) (4 simdgroups, each owns 8 queries).
 kernel void vision_sdpa(device const float *qkv [[buffer(0)]],
                         device const uint *cu_seqlens [[buffer(1)]],
                         device float *out [[buffer(2)]],
@@ -238,84 +249,231 @@ kernel void vision_sdpa(device const float *qkv [[buffer(0)]],
                         uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint tok = gid.x;
+    uint q0 = gid.x * 32u;
     uint h = gid.y;
-    if (tok >= p.seq_len || h >= p.heads) return;
+    if (q0 >= p.seq_len || h >= p.heads) return;
+    uint q_len = min(32u, p.seq_len - q0);
 
-    uint seg_s = 0u, seg_e = p.seq_len;
-    for (uint s = 0; s < p.num_segs; ++s) {
-        uint a = cu_seqlens[s];
-        uint b = cu_seqlens[s + 1u];
-        if (tok >= a && tok < b) {
-            seg_s = a;
-            seg_e = b;
-            break;
+    constexpr uint N_DT = 16u;
+    constexpr uint D_STRIDE = 128u;
+    threadgroup half Q_tg[32 * D_STRIDE];
+    threadgroup half KV_tg[32 * D_STRIDE];
+    threadgroup float S_tg[32 * 32];
+    threadgroup half P_tg[32 * 32];
+    threadgroup uint tg_seg_s[32];
+    threadgroup uint tg_seg_e[32];
+    threadgroup float tg_m[32];
+    threadgroup float tg_l[32];
+    threadgroup float tg_alpha[32];
+    threadgroup uint tg_tile_ks, tg_tile_ke;
+
+    const float NEG_BIG = -1e30f;
+    const float VALID_THRESH = -1e29f;
+
+    if (tid < 32u) {
+        uint seg_s = p.seq_len;
+        uint seg_e = 0u;
+        if (tid < q_len) {
+            uint gq = q0 + tid;
+            seg_s = 0u;
+            seg_e = p.seq_len;
+            for (uint s = 0u; s < p.num_segs; ++s) {
+                uint a = cu_seqlens[s];
+                uint b = cu_seqlens[s + 1u];
+                if (gq >= a && gq < b) {
+                    seg_s = a;
+                    seg_e = b;
+                    break;
+                }
+            }
+        }
+        tg_seg_s[tid] = seg_s;
+        tg_seg_e[tid] = seg_e;
+        tg_m[tid] = NEG_BIG;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 0.0f;
+
+        uint mn = simd_min(seg_s);
+        uint mx = simd_max(seg_e);
+        if (tid == 0u) {
+            tg_tile_ks = mn;
+            tg_tile_ke = mx;
         }
     }
-
-    threadgroup float tg_q[128];
-    threadgroup float tg_scores[64];
-    threadgroup float tg_m_new, tg_alpha, tg_tsum;
 
     uint D = p.head_dim;
     uint hdim_all = p.heads * D;
     ulong qkv_stride = ulong(3u * hdim_all);
-    device const float *q_ptr = qkv + ulong(tok) * qkv_stride + ulong(h) * D;
-    if (tid < D) tg_q[tid] = q_ptr[tid];
+    float scale = rsqrt(float(D));
+
+    // Load Q tile [32, D_STRIDE] once into threadgroup memory (coalesced float -> half).
+    for (uint r = sg; r < 32u; r += 4u) {
+        uint gq = q0 + r;
+        device const float *qp = qkv + ulong(gq) * qkv_stride + ulong(h) * D;
+        threadgroup half *dst = Q_tg + r * D_STRIDE;
+        for (uint c = lane; c < D_STRIDE; c += 32u) {
+            dst[c] = (gq < p.seq_len && c < D) ? half(qp[c]) : half(0.0h);
+        }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float scale = rsqrt(float(D));
-    float acc = 0.0f;
-    float m_prev = -INFINITY;
-    float l_sum = 0.0f;
+    uint tile_ks = tg_tile_ks;
+    uint tile_ke = tg_tile_ke;
+    uint sg_q0 = sg * 8u;
+    threadgroup float *s_sg = S_tg + sg_q0 * 32u;
+    threadgroup half *p_sg = P_tg + sg_q0 * 32u;
 
-    for (uint k0 = seg_s; k0 < seg_e; k0 += 64u) {
-        uint k_len = min(64u, seg_e - k0);
-        for (uint j = sg; j < k_len; j += 4u) {
-            device const float *kp = qkv + ulong(k0 + j) * qkv_stride + ulong(hdim_all) + ulong(h) * D;
-            float dot_v = 0.0f;
-            for (uint d = lane; d < D; d += 32u) dot_v += tg_q[d] * kp[d];
-            float sc = simd_sum(dot_v) * scale;
-            if (lane == 0u) tg_scores[j] = sc;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 o_acc[N_DT];
+    #pragma clang loop unroll(full)
+    for (uint di = 0u; di < N_DT; ++di) {
+        o_acc[di] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
 
-        if (sg == 0u) {
-            float m_tile = -INFINITY;
-            for (uint j = lane; j < k_len; j += 32u) m_tile = max(m_tile, tg_scores[j]);
-            m_tile = simd_max(m_tile);
-            float m_new = max(m_prev, m_tile);
-            float alpha = (m_prev == -INFINITY) ? 0.0f : exp(m_prev - m_new);
-            float tsum = 0.0f;
-            for (uint j = lane; j < k_len; j += 32u) {
-                float pv = isfinite(m_new) ? exp(tg_scores[j] - m_new) : 0.0f;
-                tg_scores[j] = pv;
-                tsum += pv;
-            }
-            tsum = simd_sum(tsum);
-            if (lane == 0u) {
-                tg_m_new = m_new;
-                tg_alpha = alpha;
-                tg_tsum = tsum;
+    uint row_local = lane >> 2;       // 0..7 within this simdgroup's 8 queries
+    uint col_sub = lane & 3u;         // 0..3 quarter of the 32 keys
+    uint col_off = col_sub * 8u;
+    uint qr = sg_q0 + row_local;
+    uint my_seg_s = tg_seg_s[qr];
+    uint my_seg_e = tg_seg_e[qr];
+
+    for (uint k0 = tile_ks; k0 < tile_ke; k0 += 32u) {
+        // 1. Load K tile [32, D_STRIDE] into KV_tg.
+        for (uint r = sg; r < 32u; r += 4u) {
+            uint gk = k0 + r;
+            device const float *kp = qkv + ulong(gk) * qkv_stride + ulong(hdim_all) + ulong(h) * D;
+            threadgroup half *dst = KV_tg + r * D_STRIDE;
+            for (uint c = lane; c < D_STRIDE; c += 32u) {
+                dst[c] = (gk < tile_ke && c < D) ? half(kp[c]) : half(0.0h);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float alpha = tg_alpha;
-        m_prev = tg_m_new;
-        l_sum = l_sum * alpha + tg_tsum;
-        if (tid < D) {
-            float y = acc * alpha;
-            ulong v_base = ulong(2u * hdim_all) + ulong(h) * D + tid;
-            for (uint j = 0; j < k_len; ++j) {
-                y += tg_scores[j] * qkv[ulong(k0 + j) * qkv_stride + v_base];
+        // 2. S[8, 32] = Q[8, D_STRIDE] @ K[32, D_STRIDE]^T using simdgroup_matrix.
+        simdgroup_float8x8 s_acc[4];
+        #pragma clang loop unroll(full)
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            s_acc[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (uint di = 0u; di < N_DT; ++di) {
+            uint d0 = di * 8u;
+            simdgroup_half8x8 qm;
+            simdgroup_load(qm, Q_tg + sg_q0 * D_STRIDE + d0, D_STRIDE);
+            #pragma clang loop unroll(full)
+            for (uint kt = 0u; kt < 4u; ++kt) {
+                simdgroup_half8x8 km;
+                simdgroup_load(km, KV_tg + (kt * 8u) * D_STRIDE + d0, D_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc[kt], qm, km, s_acc[kt]);
             }
-            acc = y;
+        }
+        #pragma clang loop unroll(full)
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            simdgroup_store(s_acc[kt], s_sg + kt * 8u, 32u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Load V tile [32, D_STRIDE] into KV_tg (reusing K's scratch buffer).
+        for (uint r = sg; r < 32u; r += 4u) {
+            uint gk = k0 + r;
+            device const float *vp = qkv + ulong(gk) * qkv_stride + ulong(2u * hdim_all) + ulong(h) * D;
+            threadgroup half *dst = KV_tg + r * D_STRIDE;
+            for (uint c = lane; c < D_STRIDE; c += 32u) {
+                dst[c] = (gk < tile_ke && c < D) ? half(vp[c]) : half(0.0h);
+            }
+        }
+
+        // 4. Online softmax over S_tg[sg] (4 lanes per query row, 8 keys per lane) -> P_tg[sg].
+        float sv[8];
+        float mx = NEG_BIG;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            uint gk = k0 + col_off + j;
+            float v = (qr < q_len && gk >= my_seg_s && gk < my_seg_e)
+                ? (s_sg[row_local * 32u + col_off + j] * scale)
+                : NEG_BIG;
+            sv[j] = v;
+            mx = max(mx, v);
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1u));
+        mx = max(mx, simd_shuffle_xor(mx, 2u));
+
+        float m_old = tg_m[qr];
+        float m_new = max(m_old, mx);
+        float alpha = (m_old > VALID_THRESH && m_new > VALID_THRESH) ? exp(m_old - m_new) : 0.0f;
+        float psum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) {
+            float pv = (sv[j] > VALID_THRESH && m_new > VALID_THRESH) ? exp(sv[j] - m_new) : 0.0f;
+            p_sg[row_local * 32u + col_off + j] = half(pv);
+            psum += pv;
+        }
+        psum += simd_shuffle_xor(psum, 1u);
+        psum += simd_shuffle_xor(psum, 2u);
+        if (col_sub == 0u) {
+            tg_m[qr] = m_new;
+            tg_l[qr] = tg_l[qr] * alpha + psum;
+            tg_alpha[qr] = alpha;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. Rescale running O accumulators if any of this simdgroup's 8 rows shifted its max.
+        if (k0 > tile_ks && simd_any(alpha != 1.0f)) {
+            float row_a = tg_alpha[qr];
+            #pragma clang loop unroll(full)
+            for (uint t0 = 0u; t0 < N_DT; t0 += 4u) {
+                #pragma clang loop unroll(full)
+                for (uint t = 0u; t < 4u; ++t) {
+                    if (t0 + t < N_DT) simdgroup_store(o_acc[t0 + t], s_sg + t * 8u, 32u);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) {
+                    s_sg[row_local * 32u + col_off + j] *= row_a;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (uint t = 0u; t < 4u; ++t) {
+                    if (t0 + t < N_DT) simdgroup_load(o_acc[t0 + t], s_sg + t * 8u, 32u);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 6. O[8, D_STRIDE] += P[8, 32] @ V[32, D_STRIDE] using simdgroup_matrix.
+        #pragma clang loop unroll(full)
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, p_sg + ks, 32u);
+            #pragma clang loop unroll(full)
+            for (uint di = 0u; di < N_DT; ++di) {
+                simdgroup_half8x8 vm;
+                simdgroup_load(vm, KV_tg + ks * D_STRIDE + di * 8u, D_STRIDE);
+                simdgroup_multiply_accumulate(o_acc[di], pm, vm, o_acc[di]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid < D) {
-        out[ulong(tok) * hdim_all + ulong(h) * D + tid] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
+    // 7. Normalize by l_sum and write final out [seq_len, heads, D].
+    float inv_l = (qr < q_len && tg_l[qr] > 0.0f) ? (1.0f / tg_l[qr]) : 0.0f;
+    device float *out_r = out + ulong(q0 + qr) * hdim_all + ulong(h) * D;
+    #pragma clang loop unroll(full)
+    for (uint t0 = 0u; t0 < N_DT; t0 += 4u) {
+        uint d0 = t0 * 8u;
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            if (t0 + t < N_DT) simdgroup_store(o_acc[t0 + t], s_sg + t * 8u, 32u);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (qr < q_len) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) {
+                uint col = d0 + col_off + j;
+                if (col < D) {
+                    out_r[col] = s_sg[row_local * 32u + col_off + j] * inv_l;
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

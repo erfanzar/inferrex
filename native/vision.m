@@ -238,7 +238,7 @@ static void v_encode_gemm(id<MTLComputeCommandEncoder> enc, EmlxVisionEngine *en
     [enc setBuffer:y offset:0 atIndex:3];
     [enc setBuffer:extra ?: y offset:0 atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake((n + 31u) / 32u, (m + 31u) / 32u, 1)
+    [enc dispatchThreadgroups:MTLSizeMake((n + 63u) / 64u, (m + 63u) / 64u, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -341,7 +341,7 @@ bool emlx_vision_encode(const char *shader_src, const VisionEncodeDesc *d,
             [enc setBuffer:b_cu offset:0 atIndex:1];
             [enc setBuffer:b_attn offset:0 atIndex:2];
             [enc setBytes:&ap length:sizeof(ap) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(d->seq_len, d->heads, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((d->seq_len + 31u) / 32u, d->heads, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             v_encode_gemm(enc, eng, b_attn, prw, prb, b_hidden, nil,

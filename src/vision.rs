@@ -1280,4 +1280,215 @@ mod tests {
         let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-2, "Metal ViT max_err={max_err} too high vs FP32 reference");
     }
+
+    #[test]
+    fn metal_tiled_vision_sdpa_and_gemm_match_cpu_reference_across_segments_and_tails() {
+        // Exercises 64x64 GEMM tails, 32x32 tiled FlashAttention online-softmax rescaling,
+        // multi-segment cu_seqlens straddling 32-query tile boundaries, and head_dim in {64, 72, 128}.
+        let cases: &[(usize, usize, usize, usize, usize, &[u32])] = &[
+            (80, 2, 128, 320, 128, &[0, 20, 52, 80]),
+            (76, 1, 72, 144, 72, &[0, 36, 76]),
+            (128, 2, 64, 192, 64, &[0, 36, 128]),
+        ];
+        for &(seq_len, heads, head_dim, inter, out_hidden, cu) in cases {
+            let hidden = heads * head_dim;
+            let patch_dim = 12usize;
+            let merge_size = 2usize;
+            let out_toks = seq_len / (merge_size * merge_size);
+            let merge_dim = hidden * merge_size * merge_size;
+
+            let make_vec = |n: usize, seed: u32, scale: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|i| {
+                        let x = ((i as u32).wrapping_mul(1664525).wrapping_add(seed)) >> 16;
+                        ((x & 0xff) as f32 / 127.5 - 1.0) * scale
+                    })
+                    .collect()
+            };
+            let patches = make_vec(seq_len * patch_dim, 3, 0.5);
+            let pos_embeds = make_vec(seq_len * hidden, 7, 0.2);
+            let freqs = make_vec(seq_len * (head_dim / 2), 11, 0.3);
+            let patch_w = make_vec(hidden * patch_dim, 17, 0.15);
+            let patch_b = make_vec(hidden, 19, 0.05);
+            let n1w: Vec<f32> = (0..hidden).map(|i| 0.9 + (i % 7) as f32 * 0.03).collect();
+            let n1b = make_vec(hidden, 23, 0.05);
+            let qkvw = make_vec(3 * hidden * hidden, 29, 0.08);
+            let qkvb = make_vec(3 * hidden, 31, 0.05);
+            let prw = make_vec(hidden * hidden, 37, 0.08);
+            let prb = make_vec(hidden, 41, 0.05);
+            let n2w: Vec<f32> = (0..hidden).map(|i| 1.0 + (i % 5) as f32 * 0.02).collect();
+            let n2b = make_vec(hidden, 43, 0.05);
+            let f1w = make_vec(inter * hidden, 47, 0.08);
+            let f1b = make_vec(inter, 53, 0.05);
+            let f2w = make_vec(hidden * inter, 59, 0.08);
+            let f2b = make_vec(hidden, 61, 0.05);
+            let mnw: Vec<f32> = (0..hidden).map(|i| 0.95 + (i % 4) as f32 * 0.03).collect();
+            let mnb = make_vec(hidden, 67, 0.05);
+            let m1w = make_vec(merge_dim * merge_dim, 71, 0.03);
+            let m1b = make_vec(merge_dim, 73, 0.05);
+            let m2w = make_vec(out_hidden * merge_dim, 79, 0.04);
+            let m2b = make_vec(out_hidden, 83, 0.05);
+
+            let vt = |v: &[f32]| VisionTensor {
+                ptr: v.as_ptr().cast(),
+                bytes: std::mem::size_of_val(v),
+                dtype: 0,
+                pad: 0,
+            };
+            let blk = VisionBlockDesc {
+                norm1_w: vt(&n1w), norm1_b: vt(&n1b),
+                qkv_w: vt(&qkvw), qkv_b: vt(&qkvb),
+                proj_w: vt(&prw), proj_b: vt(&prb),
+                norm2_w: vt(&n2w), norm2_b: vt(&n2b),
+                fc1_w: vt(&f1w), fc1_b: vt(&f1b),
+                fc2_w: vt(&f2w), fc2_b: vt(&f2b),
+            };
+            let desc = VisionEncodeDesc {
+                seq_len: seq_len as u32,
+                patch_dim: patch_dim as u32,
+                hidden: hidden as u32,
+                intermediate: inter as u32,
+                heads: heads as u32,
+                head_dim: head_dim as u32,
+                merge_size: merge_size as u32,
+                out_hidden: out_hidden as u32,
+                depth: 1,
+                num_segs: (cu.len() - 1) as u32,
+                eps: 1e-6,
+                pad: 0,
+                patches: patches.as_ptr(),
+                pos_embeds: pos_embeds.as_ptr(),
+                freqs: freqs.as_ptr(),
+                cu_seqlens: cu.as_ptr(),
+                patch_w: vt(&patch_w),
+                patch_b: vt(&patch_b),
+                blocks: &blk,
+                merger_norm_w: vt(&mnw),
+                merger_norm_b: vt(&mnb),
+                merger_fc1_w: vt(&m1w),
+                merger_fc1_b: vt(&m1b),
+                merger_fc2_w: vt(&m2w),
+                merger_fc2_b: vt(&m2b),
+            };
+            let mut gpu_out = vec![0.0f32; out_toks * out_hidden];
+            let mut err = [0u8; 2048];
+            let ok = unsafe {
+                emlx_vision_encode(
+                    VISION_SHADER.as_ptr().cast(),
+                    &desc,
+                    gpu_out.as_mut_ptr(),
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            assert!(ok, "tiled Metal vision encode failed (seq={seq_len}, D={head_dim}): {}", c_error(&err));
+
+            let ln = |x: &[f32], rows: usize, cols: usize, w: &[f32], b: &[f32]| -> Vec<f32> {
+                let mut y = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    let xr = &x[r * cols..(r + 1) * cols];
+                    let mean = xr.iter().sum::<f32>() / cols as f32;
+                    let var = xr.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
+                    let inv = 1.0 / (var + 1e-6).sqrt();
+                    for c in 0..cols {
+                        y[r * cols + c] = (xr[c] - mean) * inv * w[c] + b[c];
+                    }
+                }
+                y
+            };
+            let mm = |x: &[f32], m: usize, k: usize, w: &[f32], n: usize, b: &[f32]| -> Vec<f32> {
+                let mut y = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut s = b[c];
+                        for kk in 0..k {
+                            s += x[r * k + kk] * w[c * k + kk];
+                        }
+                        y[r * n + c] = s;
+                    }
+                }
+                y
+            };
+            let mut h = mm(&patches, seq_len, patch_dim, &patch_w, hidden, &patch_b);
+            for (a, p) in h.iter_mut().zip(&pos_embeds) { *a += *p; }
+            let xn = ln(&h, seq_len, hidden, &n1w, &n1b);
+            let mut qkv = mm(&xn, seq_len, hidden, &qkvw, 3 * hidden, &qkvb);
+            let half_d = head_dim / 2;
+            for t in 0..seq_len {
+                for hd in 0..heads {
+                    for d in 0..half_d {
+                        let ang = freqs[t * half_d + d];
+                        let (cs, sn) = (ang.cos(), ang.sin());
+                        let q0_i = t * 3 * hidden + hd * head_dim + d;
+                        let q1_i = q0_i + half_d;
+                        let (q0, q1) = (qkv[q0_i], qkv[q1_i]);
+                        qkv[q0_i] = q0 * cs - q1 * sn;
+                        qkv[q1_i] = q1 * cs + q0 * sn;
+                        let k0_i = t * 3 * hidden + hidden + hd * head_dim + d;
+                        let k1_i = k0_i + half_d;
+                        let (k0, k1) = (qkv[k0_i], qkv[k1_i]);
+                        qkv[k0_i] = k0 * cs - k1 * sn;
+                        qkv[k1_i] = k1 * cs + k0 * sn;
+                    }
+                }
+            }
+            let mut attn = vec![0.0f32; seq_len * hidden];
+            let scale = (head_dim as f32).sqrt().recip();
+            for seg in cu.windows(2) {
+                let (sa, sb) = (seg[0] as usize, seg[1] as usize);
+                for t in sa..sb {
+                    for hd in 0..heads {
+                        let mut scores = vec![0.0f32; sb - sa];
+                        let mut mx = f32::NEG_INFINITY;
+                        for (idx, s) in (sa..sb).enumerate() {
+                            let mut dot = 0.0f32;
+                            for d in 0..head_dim {
+                                dot += qkv[t * 3 * hidden + hd * head_dim + d]
+                                     * qkv[s * 3 * hidden + hidden + hd * head_dim + d];
+                            }
+                            scores[idx] = dot * scale;
+                            mx = mx.max(scores[idx]);
+                        }
+                        let mut denom = 0.0f32;
+                        for sc in &mut scores { *sc = (*sc - mx).exp(); denom += *sc; }
+                        for d in 0..head_dim {
+                            let mut acc = 0.0f32;
+                            for (idx, s) in (sa..sb).enumerate() {
+                                acc += (scores[idx] / denom) * qkv[s * 3 * hidden + 2 * hidden + hd * head_dim + d];
+                            }
+                            attn[t * hidden + hd * head_dim + d] = acc;
+                        }
+                    }
+                }
+            }
+            let proj = mm(&attn, seq_len, hidden, &prw, hidden, &prb);
+            for (a, b) in h.iter_mut().zip(&proj) { *a += *b; }
+            let xn2 = ln(&h, seq_len, hidden, &n2w, &n2b);
+            let mut mlp = mm(&xn2, seq_len, hidden, &f1w, inter, &f1b);
+            for v in &mut mlp {
+                let inner = 0.7978845608_f32 * (*v + 0.044715 * (*v) * (*v) * (*v));
+                *v = 0.5 * (*v) * (1.0 + inner.tanh());
+            }
+            let mlp2 = mm(&mlp, seq_len, inter, &f2w, hidden, &f2b);
+            for (a, b) in h.iter_mut().zip(&mlp2) { *a += *b; }
+            let mn = ln(&h, seq_len, hidden, &mnw, &mnb);
+            let mut m1 = mm(&mn, out_toks, merge_dim, &m1w, merge_dim, &m1b);
+            for v in &mut m1 {
+                let x = *v * std::f32::consts::FRAC_1_SQRT_2;
+                let s = if x < 0.0 { -1.0f32 } else { 1.0f32 };
+                let ax = x.abs();
+                let t = 1.0 / (1.0 + 0.3275911 * ax);
+                let erf = s * (1.0 - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+                                       - 0.284496736) * t + 0.254829592) * t) * (-ax * ax).exp());
+                *v = 0.5 * (*v) * (1.0 + erf);
+            }
+            let cpu_out = mm(&m1, out_toks, merge_dim, &m2w, out_hidden, &m2b);
+
+            let max_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-2,
+                "tiled Metal vision mismatch (seq={seq_len}, D={head_dim}, cu={cu:?}): max_err={max_err}"
+            );
+        }
+    }
 }
