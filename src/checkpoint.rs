@@ -1442,11 +1442,64 @@ impl Checkpoint {
         cache.borrow_mut().schedule(base, index, ranges, Some((self.gpu()?, false)))
     }
 
+    pub(crate) fn prefetch_mxfp4_experts_2(
+        &self,
+        switch_names: &[String; 2],
+        unique_ids: &[u32],
+        expected_bytes: u32,
+    ) -> Result<(), String> {
+        let Some(cache) = &self.experts else {
+            return Ok(());
+        };
+        let missing: Vec<(usize, usize)> = {
+            let rw = cache.borrow();
+            if !rw.slab_enabled() {
+                return Ok(());
+            }
+            let mut m = Vec::new();
+            for &id_u32 in unique_ids {
+                let id = id_u32 as usize;
+                for (j, name) in switch_names.iter().enumerate() {
+                    let ready = rw
+                        .ready_addrs(name)
+                        .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes);
+                    if !ready {
+                        m.push((j, id));
+                    }
+                }
+            }
+            m
+        };
+        for (j, id) in missing {
+            self.prefetch_mxfp4_expert(&switch_names[j], id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_mxfp4_experts_resident_2(
         &self,
         switch_names: &[String; 2],
         unique_ids: &[u32],
         expected_bytes: u32,
+    ) -> Result<bool, String> {
+        self.ensure_mxfp4_experts_resident_2_mode(switch_names, unique_ids, expected_bytes, false)
+    }
+
+    pub(crate) fn ensure_mxfp4_experts_resident_2_scan(
+        &self,
+        switch_names: &[String; 2],
+        unique_ids: &[u32],
+        expected_bytes: u32,
+    ) -> Result<bool, String> {
+        self.ensure_mxfp4_experts_resident_2_mode(switch_names, unique_ids, expected_bytes, true)
+    }
+
+    fn ensure_mxfp4_experts_resident_2_mode(
+        &self,
+        switch_names: &[String; 2],
+        unique_ids: &[u32],
+        expected_bytes: u32,
+        scan_mode: bool,
     ) -> Result<bool, String> {
         let Some(cache) = &self.experts else { return Ok(false) };
         {
@@ -1467,7 +1520,7 @@ impl Checkpoint {
                             .is_some_and(|arr| arr[id].0 != 0 && arr[id].1 == expected_bytes);
                         if ready {
                             if attempt == 0 {
-                                let _ = rw.get(name, id)?;
+                                let _ = if scan_mode { rw.get_scan(name, id)? } else { rw.get(name, id)? };
                             }
                         } else {
                             missing.push((j, id));
@@ -1485,7 +1538,8 @@ impl Checkpoint {
                     scheduled += 1;
                 }
                 let (j, id) = missing[resolve_idx];
-                let _ = cache.borrow_mut().get(&switch_names[j], id)?;
+                let mut rw = cache.borrow_mut();
+                let _ = if scan_mode { rw.get_scan(&switch_names[j], id)? } else { rw.get(&switch_names[j], id)? };
             }
         }
         let rw = cache.borrow();

@@ -17,10 +17,12 @@ inline float m5_clamp_sq_relu(float x, float clamp_scale) {
     return t * t;
 }
 
-inline float m5_decay(float logit, float dt_bias, float a_log) {
+inline float m5_decay(float logit, float dt_bias, float a_log, float decay_lb) {
     float dt = logit + dt_bias;
     float softplus = max(dt, 0.0f) + log(1.0f + exp(-fabs(dt)));
-    return exp(-exp(a_log) * softplus);
+    float g = -exp(a_log) * softplus;
+    if (isfinite(decay_lb)) g = max(g, decay_lb);
+    return exp(g);
 }
 
 // ---------------------------------------------------------------------------
@@ -55,11 +57,11 @@ kernel void m5_wide_read_norm(constant M5ReadNormShape &s [[buffer(0)]],
     device const float4 *w4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    if (h4 <= 768u) {
-        float4 vals[3];
+    if (h4 <= 1536u) {
+        float4 vals[6];
         float sum_sq = 0.0f;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < h4) {
                 float4 v = g0 * s0[i] + g1 * s1[i] + g2 * s2[i];
@@ -81,7 +83,7 @@ kernel void m5_wide_read_norm(constant M5ReadNormShape &s [[buffer(0)]],
         float inv_v = inv;
         bool bad = false;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < h4) {
                 float4 y = vals[k] * inv_v * w4[i];
@@ -242,11 +244,11 @@ kernel void m5_wide_write_read_norm(constant M5WriteReadShape &s [[buffer(0)]],
     device const float4 *w4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
     bool bad = false;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 u = u4[i];
@@ -274,7 +276,7 @@ kernel void m5_wide_write_read_norm(constant M5WriteReadShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_v = inv;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 y = vals[k] * inv_v * w4[i];
@@ -827,6 +829,7 @@ struct M5GdpShape {
     uint hist_off; // offset in floats into private state buffer (after heads*dv*dk)
     float eps;
     uint snap_stride; // 0 = no snapshots; >0 = floats per snapshot slot (0=initial, k=after token k-1)
+    float decay_lower_bound;
 };
 
 kernel void m5_gdp_conv(constant M5GdpShape &s [[buffer(0)]],
@@ -934,7 +937,7 @@ kernel void m5_gdp_delta_gate(constant M5GdpShape &s [[buffer(0)]],
             uint tok = s.first + t;
             device const float *pk = packed + ulong(tok) * s.packed_stride;
             device const float *pr = params + ulong(tok) * param_stride;
-            float dec = m5_decay(pr[h], dt_bias, a_log);
+            float dec = m5_decay(pr[h], dt_bias, a_log, s.decay_lower_bound);
             #pragma clang loop unroll(full)
             for (uint j = 0; j < 8u; ++j) st[j] *= dec;
 
@@ -1035,10 +1038,10 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     device const float4 *b4 = reinterpret_cast<device const float4 *>(aux + s.q_norm_b_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float ls = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 v = x4[i];
@@ -1057,7 +1060,7 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     float m = mu;
     float lv = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 d = vals[k] - m;
@@ -1075,7 +1078,7 @@ kernel void m5_idx_qnorm(constant M5IdxShape &s [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float iv = inv;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             o4[i] = vals[k] * iv * w4[i] + b4[i];
@@ -1416,8 +1419,8 @@ kernel void m5_moe_select(constant M5MoeShape &s [[buffer(0)]],
 
     float p0 = (id0 < s.experts) ? m5_sigmoid(row_logits[id0]) : 0.0f;
     float p1 = (id1 < s.experts) ? m5_sigmoid(row_logits[id1]) : 0.0f;
-    float s0 = (id0 < s.experts) ? (p0 + bias[id0]) : -INFINITY;
-    float s1 = (id1 < s.experts) ? (p1 + bias[id1]) : -INFINITY;
+    float s0 = (id0 < s.experts) ? (((s.pad != 0u) ? row_logits[id0] : p0) + bias[id0]) : -INFINITY;
+    float s1 = (id1 < s.experts) ? (((s.pad != 0u) ? row_logits[id1] : p1) + bias[id1]) : -INFINITY;
     bool bad = (id0 < s.experts && (!isfinite(row_logits[id0]) || !isfinite(s0))) ||
                (id1 < s.experts && (!isfinite(row_logits[id1]) || !isfinite(s1)));
     if (lane == 0) sg_bad[sg] = simd_any(bad) ? 1u : 0u;
@@ -1968,10 +1971,10 @@ kernel void m5_mtp_fuse_cat(constant M5MtpFuseShape &s [[buffer(0)]],
     device float4 *dst = reinterpret_cast<device float4 *>(
         cat + ulong(token) * (2u * s.hidden) + ulong(half_idx) * s.hidden);
 
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 v = src[i];
@@ -1993,7 +1996,7 @@ kernel void m5_mtp_fuse_cat(constant M5MtpFuseShape &s [[buffer(0)]],
     float iv = inv;
     bool bad = false;
     #pragma clang loop unroll(full)
-    for (uint k = 0; k < 3u; ++k) {
+    for (uint k = 0; k < 6u; ++k) {
         uint i = tid + k * 256u;
         if (i < h4) {
             float4 y = vals[k] * iv * wt[i];
@@ -2021,11 +2024,11 @@ kernel void m5_rms_norm_out(constant M5RmsShape &s [[buffer(0)]],
     device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(token) * s.width);
     device const float4 *wt4 = reinterpret_cast<device const float4 *>(aux + s.norm_off);
     device float4 *o4 = reinterpret_cast<device float4 *>(out + ulong(token) * s.width);
-    float4 vals[3];
+    float4 vals[6];
     float sum_sq = 0.0f;
-    if (w4 <= 768u) {
+    if (w4 <= 1536u) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < w4) {
                 float4 v = x4[i];
@@ -2047,7 +2050,7 @@ kernel void m5_rms_norm_out(constant M5RmsShape &s [[buffer(0)]],
         float iv = inv;
         bool bad = false;
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 3u; ++k) {
+        for (uint k = 0; k < 6u; ++k) {
             uint i = tid + k * 256u;
             if (i < w4) {
                 float4 y = vals[k] * iv * wt4[i];
@@ -2244,6 +2247,182 @@ kernel void m5_mxfp4_moe_w2_combine(constant M5MoeShape &s [[buffer(0)]],
     }
 }
 
+// Grouped indirect MXFP4 w1 [inter, latent] + clamped squared ReLU for N = 1..4 slots
+// sharing the SAME expert plane: reads each MXFP4 weight row ONCE across all N tokens!
+template <uint N>
+inline void m5_mxfp4_moe_w1_grp_run(device const float *latent,
+                                    device const uint *base,
+                                    thread const M5ExpertGroup &grp,
+                                    constant M5MoeShape &s,
+                                    device float *hidden,
+                                    uint row,
+                                    uint lane) {
+    uint inputs[N];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) inputs[i] = grp.slots[i] / s.top_k;
+    uint w_stride = s.latent >> 3;
+    uint s_stride = s.latent >> 5;
+    uint cols4 = s.latent >> 2;
+    device const uint *w0 = base + ulong(row) * w_stride;
+    device const uchar *sc_base = reinterpret_cast<device const uchar *>(base + ulong(s.inter) * w_stride);
+    device const uchar *s0 = sc_base + ulong(row) * s_stride;
+    auto x4 = reinterpret_cast<device const float4 *>(latent);
+
+    float acc[N][4] = {};
+    uint lg = lane >> 2;
+    for (uint col = 0; col < s.latent; col += 256u) {
+        uint wi = (col >> 3) + lane;
+        uint gi = (col >> 5) + lg;
+        uint p0 = w0[wi];
+        uint p1 = w0[w_stride + wi];
+        uint p2 = w0[2u * w_stride + wi];
+        uint p3 = w0[3u * w_stride + wi];
+        float sc0 = quant_ue8m0_to_float(s0[gi]);
+        float sc1 = quant_ue8m0_to_float(s0[s_stride + gi]);
+        float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
+        float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
+
+        float4 w0a = float4(quant_decode_fp4_u16(ushort(p0))) * sc0;
+        float4 w0b = float4(quant_decode_fp4_u16(ushort(p0 >> 16))) * sc0;
+        float4 w1a = float4(quant_decode_fp4_u16(ushort(p1))) * sc1;
+        float4 w1b = float4(quant_decode_fp4_u16(ushort(p1 >> 16))) * sc1;
+        float4 w2a = float4(quant_decode_fp4_u16(ushort(p2))) * sc2;
+        float4 w2b = float4(quant_decode_fp4_u16(ushort(p2 >> 16))) * sc2;
+        float4 w3a = float4(quant_decode_fp4_u16(ushort(p3))) * sc3;
+        float4 w3b = float4(quant_decode_fp4_u16(ushort(p3 >> 16))) * sc3;
+
+        uint xoff4 = (col >> 2) + lane * 2u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            ulong base4 = ulong(inputs[i]) * cols4 + xoff4;
+            float4 xa = x4[base4];
+            float4 xb = x4[base4 + 1u];
+            acc[i][0] += dot(w0a, xa) + dot(w0b, xb);
+            acc[i][1] += dot(w1a, xa) + dot(w1b, xb);
+            acc[i][2] += dot(w2a, xa) + dot(w2b, xb);
+            acc[i][3] += dot(w3a, xa) + dot(w3b, xb);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float r0 = simd_sum(acc[i][0]);
+        float r1 = simd_sum(acc[i][1]);
+        float r2 = simd_sum(acc[i][2]);
+        float r3 = simd_sum(acc[i][3]);
+        if (lane < 4u) {
+            float v = (lane == 0u) ? r0 : (lane == 1u) ? r1 : (lane == 2u) ? r2 : r3;
+            hidden[ulong(grp.slots[i]) * s.inter + row + lane] = m5_clamp_sq_relu(v, s.clamp_scale);
+        }
+    }
+}
+
+kernel void m5_mxfp4_moe_w1_act_grp(constant M5MoeShape &s [[buffer(0)]],
+                                    device const M5ExpertGroup *groups [[buffer(1)]],
+                                    device const uint *group_count [[buffer(2)]],
+                                    device const float *latent [[buffer(3)]],
+                                    device float *hidden [[buffer(4)]],
+                                    device const uint *stop [[buffer(5)]],
+                                    uint3 pos [[thread_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint g = pos.y;
+    if (g >= *group_count) return;
+    uint row = (pos.x / 32u) * 4u;
+    if (row >= s.inter) return;
+    M5ExpertGroup grp = groups[g];
+    device const uint *w1 = grp.plane.w1;
+    if (grp.n == 4u) m5_mxfp4_moe_w1_grp_run<4>(latent, w1, grp, s, hidden, row, lane);
+    else if (grp.n == 3u) m5_mxfp4_moe_w1_grp_run<3>(latent, w1, grp, s, hidden, row, lane);
+    else if (grp.n == 2u) m5_mxfp4_moe_w1_grp_run<2>(latent, w1, grp, s, hidden, row, lane);
+    else m5_mxfp4_moe_w1_grp_run<1>(latent, w1, grp, s, hidden, row, lane);
+}
+
+// Grouped indirect MXFP4 w2 [latent, inter] for N = 1..4 slots sharing the SAME expert plane.
+template <uint N>
+inline void m5_mxfp4_moe_w2_grp_run(device const float *hidden,
+                                    device const uint *base,
+                                    thread const M5ExpertGroup &grp,
+                                    constant M5MoeShape &s,
+                                    device float *slot_out,
+                                    uint row,
+                                    uint lane) {
+    uint w_stride = s.inter >> 3;
+    uint s_stride = s.inter >> 5;
+    uint cols4 = s.inter >> 2;
+    device const uint *w0 = base + ulong(row) * w_stride;
+    device const uchar *sc_base = reinterpret_cast<device const uchar *>(base + ulong(s.latent) * w_stride);
+    device const uchar *s0 = sc_base + ulong(row) * s_stride;
+    auto x4 = reinterpret_cast<device const float4 *>(hidden);
+
+    float acc[N][4] = {};
+    uint lg = lane >> 2;
+    for (uint col = 0; col < s.inter; col += 256u) {
+        uint wi = (col >> 3) + lane;
+        uint gi = (col >> 5) + lg;
+        uint p0 = w0[wi];
+        uint p1 = w0[w_stride + wi];
+        uint p2 = w0[2u * w_stride + wi];
+        uint p3 = w0[3u * w_stride + wi];
+        float sc0 = quant_ue8m0_to_float(s0[gi]);
+        float sc1 = quant_ue8m0_to_float(s0[s_stride + gi]);
+        float sc2 = quant_ue8m0_to_float(s0[2u * s_stride + gi]);
+        float sc3 = quant_ue8m0_to_float(s0[3u * s_stride + gi]);
+
+        float4 w0a = float4(quant_decode_fp4_u16(ushort(p0))) * sc0;
+        float4 w0b = float4(quant_decode_fp4_u16(ushort(p0 >> 16))) * sc0;
+        float4 w1a = float4(quant_decode_fp4_u16(ushort(p1))) * sc1;
+        float4 w1b = float4(quant_decode_fp4_u16(ushort(p1 >> 16))) * sc1;
+        float4 w2a = float4(quant_decode_fp4_u16(ushort(p2))) * sc2;
+        float4 w2b = float4(quant_decode_fp4_u16(ushort(p2 >> 16))) * sc2;
+        float4 w3a = float4(quant_decode_fp4_u16(ushort(p3))) * sc3;
+        float4 w3b = float4(quant_decode_fp4_u16(ushort(p3 >> 16))) * sc3;
+
+        uint xoff4 = (col >> 2) + lane * 2u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < N; ++i) {
+            ulong base4 = ulong(grp.slots[i]) * cols4 + xoff4;
+            float4 xa = x4[base4];
+            float4 xb = x4[base4 + 1u];
+            acc[i][0] += dot(w0a, xa) + dot(w0b, xb);
+            acc[i][1] += dot(w1a, xa) + dot(w1b, xb);
+            acc[i][2] += dot(w2a, xa) + dot(w2b, xb);
+            acc[i][3] += dot(w3a, xa) + dot(w3b, xb);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < N; ++i) {
+        float r0 = simd_sum(acc[i][0]);
+        float r1 = simd_sum(acc[i][1]);
+        float r2 = simd_sum(acc[i][2]);
+        float r3 = simd_sum(acc[i][3]);
+        if (lane < 4u) {
+            float v = (lane == 0u) ? r0 : (lane == 1u) ? r1 : (lane == 2u) ? r2 : r3;
+            slot_out[ulong(grp.slots[i]) * s.latent + row + lane] = v;
+        }
+    }
+}
+
+kernel void m5_mxfp4_moe_w2_grp(constant M5MoeShape &s [[buffer(0)]],
+                                device const M5ExpertGroup *groups [[buffer(1)]],
+                                device const uint *group_count [[buffer(2)]],
+                                device const float *hidden [[buffer(3)]],
+                                device float *slot_out [[buffer(4)]],
+                                device const uint *stop [[buffer(5)]],
+                                uint3 pos [[thread_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    if (*stop) return;
+    uint g = pos.y;
+    if (g >= *group_count) return;
+    uint row = (pos.x / 32u) * 4u;
+    if (row >= s.latent) return;
+    M5ExpertGroup grp = groups[g];
+    device const uint *w2 = grp.plane.w2;
+    if (grp.n == 4u) m5_mxfp4_moe_w2_grp_run<4>(hidden, w2, grp, s, slot_out, row, lane);
+    else if (grp.n == 3u) m5_mxfp4_moe_w2_grp_run<3>(hidden, w2, grp, s, slot_out, row, lane);
+    else if (grp.n == 2u) m5_mxfp4_moe_w2_grp_run<2>(hidden, w2, grp, s, slot_out, row, lane);
+    else m5_mxfp4_moe_w2_grp_run<1>(hidden, w2, grp, s, slot_out, row, lane);
+}
+
 // ---------------------------------------------------------------------------
 // Fast 2-bit g64 Draft lm_head Shadow + Top-K Exact 8-bit Rescore (MTP only!)
 // Target verification ALWAYS uses the full unmodified 8-bit lm_head for 100%
@@ -2355,7 +2534,36 @@ kernel void m5_q2_lm_head_topk(constant M5Q2Shape &s [[buffer(0)]],
         auto br0 = b2 + ulong(row) * p_stride;
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint col = 0u; col < s.cols; col += 1024u) {
+        uint col_end = s.cols & ~1023u;
+        for (uint col = 0u; col < col_end; col += 1024u) {
+            uint xoff4 = (col >> 2) + lane * 8u;
+            float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
+            float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
+            float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
+                     + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
+                     + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
+                     + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+            uint wi = (col >> 5) + lane;
+            uint gi = (col >> 6) + lg;
+
+            uint2 p0 = w0[wi];
+            float d0 = m5_dot_q2_16(p0.x, x0, x1, x2, x3) + m5_dot_q2_16(p0.y, x4v, x5, x6, x7);
+            a0 = fma(d0, unpack_bf16_1(sr0[gi]), fma(sx, unpack_bf16_1(br0[gi]), a0));
+
+            uint2 p1 = w1[wi];
+            float d1 = m5_dot_q2_16(p1.x, x0, x1, x2, x3) + m5_dot_q2_16(p1.y, x4v, x5, x6, x7);
+            a1 = fma(d1, unpack_bf16_1(sr0[p_stride + gi]), fma(sx, unpack_bf16_1(br0[p_stride + gi]), a1));
+
+            uint2 p2 = w2r[wi];
+            float d2 = m5_dot_q2_16(p2.x, x0, x1, x2, x3) + m5_dot_q2_16(p2.y, x4v, x5, x6, x7);
+            a2 = fma(d2, unpack_bf16_1(sr0[2u * p_stride + gi]), fma(sx, unpack_bf16_1(br0[2u * p_stride + gi]), a2));
+
+            uint2 p3 = w3[wi];
+            float d3 = m5_dot_q2_16(p3.x, x0, x1, x2, x3) + m5_dot_q2_16(p3.y, x4v, x5, x6, x7);
+            a3 = fma(d3, unpack_bf16_1(sr0[3u * p_stride + gi]), fma(sx, unpack_bf16_1(br0[3u * p_stride + gi]), a3));
+        }
+        if ((s.cols & 512u) != 0u && lane < 16u) {
+            uint col = col_end;
             uint xoff4 = (col >> 2) + lane * 8u;
             float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
             float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
@@ -2723,8 +2931,8 @@ kernel void m5_prefill_moe_select(constant M5MoeShape &s [[buffer(0)]],
 
     float p0 = (id0 < s.experts) ? m5_sigmoid(row_logits[id0]) : 0.0f;
     float p1 = (id1 < s.experts) ? m5_sigmoid(row_logits[id1]) : 0.0f;
-    float s0 = (id0 < s.experts) ? (p0 + bias[id0]) : -INFINITY;
-    float s1 = (id1 < s.experts) ? (p1 + bias[id1]) : -INFINITY;
+    float s0 = (id0 < s.experts) ? (((s.pad != 0u) ? row_logits[id0] : p0) + bias[id0]) : -INFINITY;
+    float s1 = (id1 < s.experts) ? (((s.pad != 0u) ? row_logits[id1] : p1) + bias[id1]) : -INFINITY;
     bool bad = (id0 < s.experts && (!isfinite(row_logits[id0]) || !isfinite(s0))) ||
                (id1 < s.experts && (!isfinite(row_logits[id1]) || !isfinite(s1)));
     if (lane == 0) sg_bad[sg] = simd_any(bad) ? 1u : 0u;
@@ -2904,6 +3112,34 @@ inline void prefill_load_u2_tile(device const uint *w_u2,
     dst4[7] = prefill_decode_u2_4(w1 >> 24) * sc + bi;
 }
 
+// Zero-loop 64x64 MXFP4 (4-bit E2M1, UE8M0 group-32) tile loader into threadgroup half[64*64].
+// 128 threads: each thread owns 1 row x 32 elements (4 uint32 words = 1 MXFP4 group-32).
+inline void prefill_load_mxfp4_tile(device const uint *w_base,
+                                    threadgroup half *W_tg,
+                                    int n0, int k, uint N, uint K, uint tid) {
+    uint r_local = tid >> 1;  // 0..63
+    uint half_g  = tid & 1u;  // 0 (cols 0..31) or 1 (cols 32..63)
+    uint row_g = min(uint(n0) + r_local, N - 1u);
+    uint w_stride = K >> 3;
+    uint s_stride = K >> 5;
+    device const uint *w_ptr = w_base + ulong(row_g) * w_stride + (uint(k) >> 3) + half_g * 4u;
+    device const uchar *sc_base = reinterpret_cast<device const uchar *>(w_base + ulong(N) * w_stride);
+    float sc = quant_ue8m0_to_float(sc_base[ulong(row_g) * s_stride + (uint(k) >> 5) + half_g]);
+    uint w0 = w_ptr[0];
+    uint w1 = w_ptr[1];
+    uint w2 = w_ptr[2];
+    uint w3 = w_ptr[3];
+    threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(W_tg + r_local * 64u + half_g * 32u);
+    dst4[0] = half4(float4(quant_decode_fp4_u16(ushort(w0)))       * sc);
+    dst4[1] = half4(float4(quant_decode_fp4_u16(ushort(w0 >> 16))) * sc);
+    dst4[2] = half4(float4(quant_decode_fp4_u16(ushort(w1)))       * sc);
+    dst4[3] = half4(float4(quant_decode_fp4_u16(ushort(w1 >> 16))) * sc);
+    dst4[4] = half4(float4(quant_decode_fp4_u16(ushort(w2)))       * sc);
+    dst4[5] = half4(float4(quant_decode_fp4_u16(ushort(w2 >> 16))) * sc);
+    dst4[6] = half4(float4(quant_decode_fp4_u16(ushort(w3)))       * sc);
+    dst4[7] = half4(float4(quant_decode_fp4_u16(ushort(w3 >> 16))) * sc);
+}
+
 #if __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
 // Double-buffered Metal 4.1 NAX BF16 GEMM (BM=64, BN=64, BK=64, NSG=4).
 kernel void m5_prefill_bf16_nax(device half *x_h [[buffer(0)]],
@@ -3074,7 +3310,8 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
     if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
-    else prefill_load_u3_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
+    else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w1, W0, n0, 0, p.inter, p.latent, tid);
+    else                     prefill_load_u3_tile(w1, sc, bi, W0, n0, 0, p.inter, p.latent, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
@@ -3085,8 +3322,10 @@ inline void m5_prefill_moe_w1_nax_impl(device half *x_h,
         else          op.run(tA, tW1, acc);
         int next_k = k + BK;
         if (next_k < K) {
-            if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, buf == 0 ? W1 : W0, n0, next_k, p.inter, p.latent, tid);
-            else prefill_load_u3_tile(w1, sc, bi, buf == 0 ? W1 : W0, n0, next_k, p.inter, p.latent, tid);
+            threadgroup half *Wdst = (buf == 0) ? W1 : W0;
+            if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, Wdst, n0, next_k, p.inter, p.latent, tid);
+            else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w1, Wdst, n0, next_k, p.inter, p.latent, tid);
+            else                     prefill_load_u3_tile(w1, sc, bi, Wdst, n0, next_k, p.inter, p.latent, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
@@ -3221,7 +3460,8 @@ inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
 
     if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
-    else prefill_load_u3_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
+    else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w2, W_tg[0], n0, 0, p.latent, p.inter, tid);
+    else                     prefill_load_u3_tile(w2, sc, bi, W_tg[0], n0, 0, p.latent, p.inter, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int buf = 0;
@@ -3233,7 +3473,8 @@ inline void m5_prefill_moe_w2_nax_impl(device half *h_in,
         int next_k = k + BK;
         if (next_k < K) {
             if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
-            else prefill_load_u3_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
+            else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w2, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
+            else                     prefill_load_u3_tile(w2, sc, bi, W_tg[buf ^ 1], n0, next_k, p.latent, p.inter, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             buf ^= 1;
         }
@@ -3672,7 +3913,8 @@ inline void m3_m5_prefill_moe_w1_impl(device half *x_h,
     for (int k = 0; k < K; k += 64) {
         m3_load_a_tile_bm<BM>(x_h, A_tg, m0, m_len, k, p.latent, tid);
         if constexpr (Bits == 2) prefill_load_u2_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
-        else prefill_load_u3_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
+        else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w1, W_tg, n0, k, p.inter, p.latent, tid);
+        else                     prefill_load_u3_tile(w1, sc, bi, W_tg, n0, k, p.inter, p.latent, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3816,7 +4058,8 @@ inline void m3_m5_prefill_moe_w2_impl(device half *h_in,
     for (int k = 0; k < K; k += 64) {
         m3_load_a_tile_bm<BM>(h_in, A_tg, m0, m_len, k, p.inter, tid);
         if constexpr (Bits == 2) prefill_load_u2_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
-        else prefill_load_u3_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
+        else if (p.pad[0] != 0u) prefill_load_mxfp4_tile(w2, W_tg, n0, k, p.latent, p.inter, tid);
+        else                     prefill_load_u3_tile(w2, sc, bi, W_tg, n0, k, p.latent, p.inter, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         m3_mma_bm_64<BM>(A_tg, W_tg, acc, sg);
         threadgroup_barrier(mem_flags::mem_threadgroup);

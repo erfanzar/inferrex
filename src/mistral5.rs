@@ -53,6 +53,8 @@ struct Config {
     idx_heads: Option<usize>,
     idx_dim: Option<usize>,
     idx_eps: f32,
+    decay_lower_bound: Option<f32>,
+    router_bias_logit: bool,
 }
 
 impl Config {
@@ -72,17 +74,30 @@ impl Config {
                 .filter(|v| v.is_finite() && *v > 0.)
                 .ok_or_else(|| format!("invalid {name}: {}", t[name]))
         };
+        let decay_lower_bound = if t["linear_decay_lower_bound"].is_null() {
+            None
+        } else {
+            let v = t["linear_decay_lower_bound"]
+                .as_f64()
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("invalid linear_decay_lower_bound: {}", t["linear_decay_lower_bound"]))?;
+            Some(v)
+        };
+        let router_bias_logit = match t["router_bias_space"].as_str() {
+            Some("score") => false,
+            Some("logit") => true,
+            _ => return Err("unsupported Mistral Large 5 MoE configuration".into()),
+        };
         if t["model_type"] != "mistral_large5"
             || t["tie_word_embeddings"] != false
             || t["num_key_value_heads"] != 1
             || t["head_dim"] != t["v_head_dim"]
             || t["linear_num_key_heads"] != t["linear_num_value_heads"]
-            || !t["linear_decay_lower_bound"].is_null()
         {
             return Err("unsupported Mistral Large 5 embedding or attention configuration".into());
         }
         if t["scoring_func"] != "sigmoid"
-            || t["router_bias_space"] != "score"
             || t["norm_topk_prob"] != true
             || t["use_load_balancing_bias"] != true
             || t["n_shared_experts"] != 1
@@ -112,6 +127,8 @@ impl Config {
             idx_heads: t["index_n_heads"].as_u64().filter(|v| (1..=64).contains(v)).map(|v| v as usize),
             idx_dim: t["index_head_dim"].as_u64().filter(|v| (1..=1024).contains(v)).map(|v| v as usize),
             idx_eps: t["indexer_norm_eps"].as_f64().map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1e-6),
+            decay_lower_bound,
+            router_bias_logit,
         };
         if cfg.top_k > cfg.experts
             || cfg.max_forget > 1.
@@ -377,7 +394,7 @@ struct M5LayerDesc {
     attn_kind: u32,
     ffn_kind: u32,
     has_indexer: u32,
-    pad0: u32,
+    expert_mxfp4: u32,
     aux_buf: *mut c_void,
     state_buf: *mut *mut c_void,
     idx_k_buf: *mut *mut c_void,
@@ -453,6 +470,8 @@ struct M5RunConfig {
     greedy_last_only: u32,
     record_gdp_snaps: u32,
     restore_gdp_snap_idx: u32,
+    decay_lower_bound: f32,
+    router_bias_logit: u32,
 }
 
 #[repr(C)]
@@ -511,7 +530,7 @@ struct M5MtpDesc {
     embed_b_buf: *mut c_void,
     embed_b_off: usize,
     embed_vocab: u32,
-    embed_pad: u32,
+    router_bias_logit: u32,
 }
 
 unsafe extern "C" {
@@ -640,6 +659,7 @@ struct M5PrefillMoeDesc {
 struct M5ExpertTable {
     switch_names: [String; 2],
     plane_bytes: u32,
+    is_mxfp4: bool,
     cached_cid: u64,
     cached_gen: [u64; 2],
     table_buf: Packed,
@@ -816,11 +836,16 @@ impl GpuMtp {
             return Ok(None);
         }
 
+        let shortcut_norm_name = format!("{mlp}.shortcut_norm.weight");
         let mut aux = Vec::new();
         let norm_e_off = push_aux(&mut aux, c, &format!("{mtp}.norm_e.weight"), cfg.hidden)?;
         let norm_h_off = push_aux(&mut aux, c, &format!("{mtp}.norm_h.weight"), cfg.hidden)?;
         let input_norm_off = push_aux(&mut aux, c, &format!("{l0}.input_layernorm.weight"), cfg.hidden)?;
-        let shortcut_norm_off = push_aux(&mut aux, c, &format!("{mlp}.shortcut_norm.weight"), cfg.hidden)?;
+        let shortcut_norm_off = if c.entry_id(&shortcut_norm_name).is_some() {
+            push_aux(&mut aux, c, &shortcut_norm_name, cfg.hidden)?
+        } else {
+            u32::MAX
+        };
         let post_norm_off = push_aux(&mut aux, c, &format!("{l0}.post_attention_layernorm.weight"), cfg.hidden)?;
         let routed_norm_off = push_aux(&mut aux, c, &format!("{mlp}.routed_expert_norm.weight"), cfg.latent)?;
         let out_norm_off = push_aux(&mut aux, c, &format!("{mtp}.norm.weight"), cfg.hidden)?;
@@ -886,6 +911,7 @@ impl GpuMtp {
             experts: M5ExpertTable {
                 switch_names: [w1_name, w2_name],
                 plane_bytes: pb1,
+                is_mxfp4: true,
                 cached_cid: 0,
                 cached_gen: [u64::MAX, u64::MAX],
                 table_buf,
@@ -941,7 +967,7 @@ impl GpuMistral5 {
             return Ok(None);
         }
         if cfg.hidden % 4 != 0
-            || cfg.hidden > 3072
+            || cfg.hidden > 6144
             || cfg.dk != 128
             || cfg.dv != 64
             || cfg.dim != 256
@@ -1055,26 +1081,30 @@ impl GpuMistral5 {
                 let Some(up) = check_q8_packed(c, &format!("{mlp}.routed_expert_up_proj"))? else { return Ok(None) };
                 let w1_name = format!("{mlp}.switch_mlp.w1");
                 let w2_name = format!("{mlp}.switch_mlp.w2");
-                let (Some((b1, g1, d1)), Some((b2, g2, d2))) =
-                    (c.expert_affine_spec(&w1_name)?, c.expert_affine_spec(&w2_name)?)
-                else {
-                    return Ok(None);
-                };
-                if g1 != 64 || g2 != 64 || d1 != Dtype::BF16 || d2 != Dtype::BF16
-                    || b1 != b2 || (b1 != 2 && b1 != 3)
-                {
-                    return Ok(None);
-                }
-                let bits = b1 as u32;
-                if let Some(prev) = expert_bits_seen {
-                    if prev != bits {
-                        return Ok(None);
-                    }
-                } else {
-                    expert_bits_seen = Some(bits);
-                }
-                let pb1 = c.expert_plane_bytes(&w1_name)?;
-                let pb2 = c.expert_plane_bytes(&w2_name)?;
+                let (pb1, pb2, is_mxfp4) =
+                    if let (Some(m1), Some(m2)) = (c.mxfp4_plane_bytes(&w1_name)?, c.mxfp4_plane_bytes(&w2_name)?) {
+                        (m1, m2, true)
+                    } else {
+                        let (Some((b1, g1, d1)), Some((b2, g2, d2))) =
+                            (c.expert_affine_spec(&w1_name)?, c.expert_affine_spec(&w2_name)?)
+                        else {
+                            return Ok(None);
+                        };
+                        if g1 != 64 || g2 != 64 || d1 != Dtype::BF16 || d2 != Dtype::BF16
+                            || b1 != b2 || (b1 != 2 && b1 != 3)
+                        {
+                            return Ok(None);
+                        }
+                        let bits = b1 as u32;
+                        if let Some(prev) = expert_bits_seen {
+                            if prev != bits {
+                                return Ok(None);
+                            }
+                        } else {
+                            expert_bits_seen = Some(bits);
+                        }
+                        (c.expert_plane_bytes(&w1_name)?, c.expert_plane_bytes(&w2_name)?, false)
+                    };
                 if pb1 != pb2 || pb1 == 0 {
                     return Ok(None);
                 }
@@ -1085,6 +1115,7 @@ impl GpuMistral5 {
                 (sr, sn, rb, rn, Some(gp), Some(dp), Some(up), Some(M5ExpertTable {
                     switch_names: [w1_name, w2_name],
                     plane_bytes: pb1,
+                    is_mxfp4,
                     cached_cid: 0,
                     cached_gen: [u64::MAX, u64::MAX],
                     table_buf,
@@ -1311,11 +1342,12 @@ impl GpuMistral5 {
             None => NativeProjection::zeroed(),
         };
         let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
+        let expert_mxfp4 = u32::from(layer.experts.as_ref().is_some_and(|e| e.is_mxfp4));
         Ok(M5LayerDesc {
             attn_kind: layer.attn_kind,
             ffn_kind: layer.ffn_kind,
             has_indexer: u32::from(layer.has_indexer),
-            pad0: 0,
+            expert_mxfp4,
             aux_buf: layer.aux_buf.handle.as_ptr(),
             state_buf: &mut layer.state_buf as *mut *mut c_void,
             idx_k_buf: &mut layer.idx_k_buf as *mut *mut c_void,
@@ -1443,7 +1475,7 @@ impl GpuMistral5 {
             embed_b_buf: ptr::null_mut(),
             embed_b_off: 0,
             embed_vocab: 0,
-            embed_pad: 0,
+            router_bias_logit: u32::from(cfg.router_bias_logit),
         };
         let mut error = [0u8; 4096];
         let ok = unsafe {
@@ -1579,6 +1611,8 @@ impl GpuMistral5 {
                 greedy_last_only: 1,
                 record_gdp_snaps: 0,
                 restore_gdp_snap_idx: 0,
+                decay_lower_bound: cfg.decay_lower_bound.unwrap_or(f32::NEG_INFINITY),
+                router_bias_logit: u32::from(cfg.router_bias_logit),
             };
 
             let mut error = [0u8; 4096];
@@ -1670,9 +1704,9 @@ impl GpuMistral5 {
                     .map(|e| e as u32)
                     .collect();
 
-                let (switch_names, plane_bytes) = {
+                let (switch_names, plane_bytes, is_mxfp4) = {
                     let et = self.layers[l].experts.as_ref().ok_or("missing Mistral 5 MoE table")?;
-                    (et.switch_names.clone(), et.plane_bytes)
+                    (et.switch_names.clone(), et.plane_bytes, et.is_mxfp4)
                 };
                 let bytes_per_expert = 2usize * plane_bytes as usize;
                 // Keep each cache group within the 25% SLRU probationary segment so a group
@@ -1685,7 +1719,11 @@ impl GpuMistral5 {
                     // reader threads, then run Attention + Shared FFN on GPU in parallel!
                     if let Some(group0) = unique_experts.chunks(max_exp_per_group).next() {
                         let te_pre = prof.then(std::time::Instant::now);
-                        c.prefetch_experts_2(&switch_names, group0, plane_bytes)?;
+                        if is_mxfp4 {
+                            c.prefetch_mxfp4_experts_2(&switch_names, group0, plane_bytes)?;
+                        } else {
+                            c.prefetch_experts_2(&switch_names, group0, plane_bytes)?;
+                        }
                         if let Some(t) = te_pre { t_exp += t.elapsed().as_secs_f64() * 1000.0; }
                     }
                     let tp2 = prof.then(std::time::Instant::now);
@@ -1714,10 +1752,11 @@ impl GpuMistral5 {
                 let use_scan = p >= 128 && cache_budget >= layer_bytes.saturating_mul(4);
                 for (g_idx, group_exps) in unique_experts.chunks(max_exp_per_group).enumerate() {
                     let te0 = prof.then(std::time::Instant::now);
-                    let loaded = if use_scan {
-                        c.ensure_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?
-                    } else {
-                        c.ensure_experts_resident_2(&switch_names, group_exps, plane_bytes)?
+                    let loaded = match (is_mxfp4, use_scan) {
+                        (true, true) => c.ensure_mxfp4_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?,
+                        (true, false) => c.ensure_mxfp4_experts_resident_2(&switch_names, group_exps, plane_bytes)?,
+                        (false, true) => c.ensure_experts_resident_2_scan(&switch_names, group_exps, plane_bytes)?,
+                        (false, false) => c.ensure_experts_resident_2(&switch_names, group_exps, plane_bytes)?,
                     };
                     if !loaded {
                         return Err(format!(
@@ -2057,11 +2096,12 @@ impl GpuMistral5 {
                     None => NativeProjection::zeroed(),
                 };
                 let tbl_ptr = layer.experts.as_ref().map_or(ptr::null_mut(), |e| e.table_buf.handle.as_ptr());
+                let expert_mxfp4 = u32::from(layer.experts.as_ref().is_some_and(|e| e.is_mxfp4));
                 descs.push(M5LayerDesc {
                     attn_kind: layer.attn_kind,
                     ffn_kind: layer.ffn_kind,
                     has_indexer: u32::from(layer.has_indexer),
-                    pad0: 0,
+                    expert_mxfp4,
                     aux_buf: layer.aux_buf.handle.as_ptr(),
                     state_buf: &mut layer.state_buf as *mut *mut c_void,
                     idx_k_buf: &mut layer.idx_k_buf as *mut *mut c_void,
@@ -2140,6 +2180,8 @@ impl GpuMistral5 {
                 } else {
                     0
                 },
+                decay_lower_bound: cfg.decay_lower_bound.unwrap_or(f32::NEG_INFINITY),
+                router_bias_logit: u32::from(cfg.router_bias_logit),
             };
 
             let mut error = [0u8; 4096];
@@ -2204,7 +2246,11 @@ impl GpuMistral5 {
                         unique.push(id);
                     }
                 }
-                let loaded = c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?;
+                let loaded = if et.is_mxfp4 {
+                    c.ensure_mxfp4_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                } else {
+                    c.ensure_experts_resident_2(&et.switch_names, &unique, et.plane_bytes)?
+                };
                 if !loaded {
                     return Err(format!(
                         "Mistral 5 expert cache too small to hold {} active experts at layer {ml}",
@@ -2380,7 +2426,7 @@ impl GpuMistral5 {
                 embed_b_buf: ptr::null_mut(),
                 embed_b_off: 0,
                 embed_vocab: 0,
-                embed_pad: 0,
+                router_bias_logit: u32::from(cfg.router_bias_logit),
             };
 
             let mut status = 0u32;
@@ -2641,7 +2687,7 @@ impl GpuMistral5 {
                 embed_b_buf: embed_ptrs[2].0,
                 embed_b_off: embed_ptrs[2].1,
                 embed_vocab: embed_vocab as u32,
-                embed_pad: 0,
+                router_bias_logit: u32::from(cfg.router_bias_logit),
             };
 
             let mut error = [0u8; 4096];
@@ -2986,7 +3032,7 @@ fn routed_experts(
     let mut mixture = vec![0.; cfg.latent];
     let w1 = format!("{base}.switch_mlp.w1");
     let w2 = format!("{base}.switch_mlp.w2");
-    let selected = route(&logits, &bias, cfg.top_k, cfg.scale);
+    let selected = route_with_space(&logits, &bias, cfg.top_k, cfg.scale, cfg.router_bias_logit);
     for chunk in selected.chunks(16) {
         for name in [&w1, &w2] {
             for &(id, _) in chunk { c.prefetch_expert(name, id)?; }
@@ -3068,7 +3114,7 @@ impl Gdp {
                 &queries[head(cfg.dk)],
                 &mut keys[head(cfg.steps * cfg.dk)],
                 &values[head(cfg.steps * cfg.dv)],
-                decay(decays[h], self.dt_bias[h], self.a_log[h]),
+                decay_bounded(decays[h], self.dt_bias[h], self.a_log[h], cfg.decay_lower_bound),
                 &betas[head(cfg.steps)],
                 out,
             );
@@ -3135,10 +3181,25 @@ fn activate(x: &mut [f32], clamp: f32) {
     }
 }
 
+#[cfg(test)]
 fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, f32)> {
+    route_with_space(logits, bias, k, scale, false)
+}
+
+fn route_with_space(
+    logits: &[f32],
+    bias: &[f32],
+    k: usize,
+    scale: f32,
+    bias_in_logit: bool,
+) -> Vec<(usize, f32)> {
     let mut routes: Vec<_> = logits.iter().map(|&z| sigmoid(z)).enumerate().collect();
     // Load-balancing bias changes selection only, not the mixture weights.
-    routes.sort_by(|&(i, a), &(j, b)| (b + bias[j]).total_cmp(&(a + bias[i])));
+    routes.sort_by(|&(i, a), &(j, b)| {
+        let sa = if bias_in_logit { logits[i] + bias[i] } else { a + bias[i] };
+        let sb = if bias_in_logit { logits[j] + bias[j] } else { b + bias[j] };
+        sb.total_cmp(&sa)
+    });
     routes.truncate(k);
     let sum = routes.iter().map(|r| r.1).sum::<f32>().max(1e-20);
     for (_, weight) in &mut routes {
@@ -3196,10 +3257,19 @@ fn convolve(qkv: &mut [f32], weights: &[f32], history: &mut [f32]) {
     }
 }
 
+#[cfg(test)]
 fn decay(logit: f32, dt_bias: f32, a_log: f32) -> f32 {
+    decay_bounded(logit, dt_bias, a_log, None)
+}
+
+fn decay_bounded(logit: f32, dt_bias: f32, a_log: f32, lower_bound: Option<f32>) -> f32 {
     let dt = logit + dt_bias;
     let softplus = dt.max(0.) + (-dt.abs()).exp().ln_1p();
-    (-a_log.exp() * softplus).exp()
+    let mut g = -a_log.exp() * softplus;
+    if let Some(lb) = lower_bound {
+        g = g.max(lb);
+    }
+    g.exp()
 }
 
 // One GDP head. The [value, key] state layout makes every row contiguous.
@@ -3327,5 +3397,23 @@ mod tests {
         let mut x = [-10., 0., 16., 1000.];
         activate(&mut x, 16.);
         close(&x, &[0., 0., (16. * 1f32.tanh()).powi(2), 256.]);
+    }
+
+    #[test]
+    fn logit_space_router_bias_and_decay_lower_bound() {
+        let logits = [-2.0_f32, 0.0, 2.0];
+        let bias = [5.0_f32, 0.0, 0.0];
+        let sel = route_with_space(&logits, &bias, 2, 1.0, true);
+        assert_eq!(sel[0].0, 0);
+        assert_eq!(sel[1].0, 2);
+        let p0 = sigmoid(-2.0);
+        let p2 = sigmoid(2.0);
+        assert!((sel[0].1 - p0 / (p0 + p2)).abs() < 1e-5);
+        assert!((sel[1].1 - p2 / (p0 + p2)).abs() < 1e-5);
+
+        let unbounded = decay_bounded(100.0, 0.0, 0.0, None);
+        let bounded = decay_bounded(100.0, 0.0, 0.0, Some(-20.0));
+        assert!(unbounded < 1e-20);
+        assert!((bounded - (-20.0_f32).exp()).abs() < 1e-12);
     }
 }

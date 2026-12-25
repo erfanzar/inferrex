@@ -29,7 +29,9 @@ typedef struct {
     id<MTLComputePipelineState> moe_w2_grp_u2;
     id<MTLComputePipelineState> moe_reduce;
     id<MTLComputePipelineState> mxfp4_moe_w1_act;
+    id<MTLComputePipelineState> mxfp4_moe_w1_act_grp;
     id<MTLComputePipelineState> mxfp4_moe_w2_combine;
+    id<MTLComputePipelineState> mxfp4_moe_w2_grp;
     id<MTLComputePipelineState> quantize_q8_to_q2;
     id<MTLComputePipelineState> quantize_quant_to_q2;
     id<MTLComputePipelineState> q2_lm_head_topk;
@@ -88,7 +90,8 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         @"m5_moe_w2_combine", @"m5_moe_w2_grp",
         @"m5_moe_w1_act_u2", @"m5_moe_w1_act_grp_u2",
         @"m5_moe_w2_combine_u2", @"m5_moe_w2_grp_u2", @"m5_moe_reduce",
-        @"m5_mxfp4_moe_w1_act", @"m5_mxfp4_moe_w2_combine",
+        @"m5_mxfp4_moe_w1_act", @"m5_mxfp4_moe_w1_act_grp",
+        @"m5_mxfp4_moe_w2_combine", @"m5_mxfp4_moe_w2_grp",
         @"m5_quantize_q8_to_q2", @"m5_quantize_quant_to_q2", @"m5_q2_lm_head_topk",
         @"m5_q8_rescore_tiles", @"m5_quant_rescore_tiles",
         @"m5_greedy_tiles", @"m5_mtp_reduce_embed_q8"
@@ -103,7 +106,8 @@ static EmlxM5State *m5_ensure_pipelines(EmlxLinear *linear, char *error, size_t 
         &st->p.moe_w2_combine, &st->p.moe_w2_grp,
         &st->p.moe_w1_act_u2, &st->p.moe_w1_act_grp_u2,
         &st->p.moe_w2_combine_u2, &st->p.moe_w2_grp_u2, &st->p.moe_reduce,
-        &st->p.mxfp4_moe_w1_act, &st->p.mxfp4_moe_w2_combine,
+        &st->p.mxfp4_moe_w1_act, &st->p.mxfp4_moe_w1_act_grp,
+        &st->p.mxfp4_moe_w2_combine, &st->p.mxfp4_moe_w2_grp,
         &st->p.quantize_q8_to_q2, &st->p.quantize_quant_to_q2, &st->p.q2_lm_head_topk,
         &st->p.q8_rescore_tiles, &st->p.quant_rescore_tiles,
         &st->p.greedy_tiles, &st->p.mtp_reduce_embed_q8
@@ -188,6 +192,7 @@ typedef struct {
     uint32_t hist_off;
     float eps;
     uint32_t snap_stride;
+    float decay_lower_bound;
 } M5GdpShape;
 
 typedef struct {
@@ -235,7 +240,7 @@ typedef struct {
     uint32_t attn_kind;
     uint32_t ffn_kind;
     uint32_t has_indexer;
-    uint32_t pad0;
+    uint32_t expert_mxfp4;
     void *aux_buf;
     void **state_buf; // GDP [heads*dv*dk + channels*(k-1)] or MQA KV [pos*2*dim]
     void **idx_k_buf; // MQA DSA indexer key cache [pos*idx_dim]
@@ -279,6 +284,8 @@ typedef struct {
     uint32_t greedy_last_only;
     uint32_t record_gdp_snaps;
     uint32_t restore_gdp_snap_idx; // 0 = none; >0 = restore GDP from snap slot (idx - 1) before layer 0
+    float decay_lower_bound;
+    uint32_t router_bias_logit;
 } M5RunConfig;
 
 static bool m5_bind_proj_direct(const Projection *job, id<MTLBuffer> __autoreleasing *buf,
@@ -788,7 +795,7 @@ bool emlx_mistral5_forward(void *handle,
 
                 id<MTLBuffer> tblBuf = (__bridge id<MTLBuffer>)L->expert_table_buf;
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
-                                 (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
+                                 (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), cfg->router_bias_logit,
                                  cfg->routed_scale, cfg->clamp_scale};
                 [encoder setComputePipelineState:p->moe_select];
                 [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -865,7 +872,7 @@ bool emlx_mistral5_forward(void *handle,
                                  (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                  cfg->routed_scale, cfg->clamp_scale};
                 if (use_moe_grp) {
-                    id<MTLComputePipelineState> w1p = moe_u2 ? p->moe_w1_act_grp_u2 : p->moe_w1_act_grp;
+                    id<MTLComputePipelineState> w1p = (L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w1_act_grp : (moe_u2 ? p->moe_w1_act_grp_u2 : p->moe_w1_act_grp);
                     size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                     [encoder setComputePipelineState:w1p];
                     [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -877,7 +884,7 @@ bool emlx_mistral5_forward(void *handle,
                     [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->moe_inter / 4) * SimdWidth, slots, 1)
                        threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                 } else {
-                    id<MTLComputePipelineState> w1p = moe_u2 ? p->moe_w1_act_u2 : p->moe_w1_act;
+                    id<MTLComputePipelineState> w1p = (L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w1_act : (moe_u2 ? p->moe_w1_act_u2 : p->moe_w1_act);
                     size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                     [encoder setComputePipelineState:w1p];
                     [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -901,7 +908,8 @@ bool emlx_mistral5_forward(void *handle,
                     cfg->channels, (uint32_t)packed_stride, (uint32_t)count, 0u,
                     L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
                     cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps,
-                    (rec_snaps && snap_mems[l]) ? (uint32_t)gdp_floats : 0u
+                    (rec_snaps && snap_mems[l]) ? (uint32_t)gdp_floats : 0u,
+                    cfg->decay_lower_bound
                 };
                 [encoder setComputePipelineState:p->gdp_conv];
                 [encoder setBytes:&gs length:sizeof(gs) atIndex:0];
@@ -920,7 +928,7 @@ bool emlx_mistral5_forward(void *handle,
                                      (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                      cfg->routed_scale, cfg->clamp_scale};
                     if (use_moe_grp) {
-                        id<MTLComputePipelineState> w2p = moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp;
+                        id<MTLComputePipelineState> w2p = (L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w2_grp : (moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp);
                         size_t threads = w2p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                         [encoder setComputePipelineState:w2p];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -932,7 +940,7 @@ bool emlx_mistral5_forward(void *handle,
                         [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->latent / 4) * SimdWidth, slots, 1)
                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                     } else {
-                        [encoder setComputePipelineState:moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine];
+                        [encoder setComputePipelineState:(L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w2_combine : (moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine)];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                         [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
                         [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
@@ -1032,7 +1040,7 @@ bool emlx_mistral5_forward(void *handle,
                                      (uint32_t)count, L->router_bias_off, (uint32_t)(l + 1u), 0u,
                                      cfg->routed_scale, cfg->clamp_scale};
                     if (use_moe_grp) {
-                        id<MTLComputePipelineState> w2p = moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp;
+                        id<MTLComputePipelineState> w2p = (L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w2_grp : (moe_u2 ? p->moe_w2_grp_u2 : p->moe_w2_grp);
                         size_t threads = w2p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                         [encoder setComputePipelineState:w2p];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
@@ -1044,7 +1052,7 @@ bool emlx_mistral5_forward(void *handle,
                         [encoder dispatchThreads:MTLSizeMake((size_t)(cfg->latent / 4) * SimdWidth, slots, 1)
                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                     } else {
-                        [encoder setComputePipelineState:moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine];
+                        [encoder setComputePipelineState:(L->expert_mxfp4 != 0u) ? p->mxfp4_moe_w2_combine : (moe_u2 ? p->moe_w2_combine_u2 : p->moe_w2_combine)];
                         [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                         [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
                         [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
@@ -1355,7 +1363,7 @@ static id<MTLBuffer> m5_ensure_q2_head(EmlxLinear *linear, EmlxM5State *m5,
     uint32_t rows = (uint32_t)lm_head->rows;
     uint32_t cols = lm_head->layout.cols;
     uint32_t qfmt_tag = lm_head->layout.quant_fmt;
-    if (!lm_head->packed || rows == 0 || (rows % 128u) != 0u || (cols % 1024u) != 0u) {
+    if (!lm_head->packed || rows == 0 || (rows % 128u) != 0u || (cols % 512u) != 0u) {
         return nil;
     }
     if (m5->q2_head_buf && m5->q2_src_packed == lm_head->packed &&
@@ -1471,7 +1479,7 @@ typedef struct {
     void *embed_b_buf;
     size_t embed_b_off;
     uint32_t embed_vocab;
-    uint32_t embed_pad;
+    uint32_t router_bias_logit;
 } M5MtpDesc;
 
 // Execute 1 batched Mistral 5 built-in MTP pass (count = 1..16) in ONE single Metal 4 CB & wait.
@@ -1689,7 +1697,8 @@ bool emlx_mistral5_mtp_step(void *handle,
         }
         staging_barrier(linear, encoder);
 
-        // 3. Concurrently compute attn_in = rms_norm(x, input_layernorm) and shortcut = rms_norm(x, shortcut_norm)
+        bool has_shortcut = (m->shortcut_norm_off != UINT32_MAX);
+        // 3. Compute attn_in = rms_norm(x, input_layernorm) (+ shortcut = rms_norm(x, shortcut_norm) if shortcut_moe)
         {
             M5RmsShape r_in = {(uint32_t)hidden, (uint32_t)count, m->input_norm_off, m->eps};
             [encoder setComputePipelineState:p->rms_norm_out];
@@ -1702,27 +1711,29 @@ bool emlx_mistral5_mtp_step(void *handle,
             [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            M5RmsShape r_sc = {(uint32_t)hidden, (uint32_t)count, m->shortcut_norm_off, m->eps};
-            [encoder setBytes:&r_sc length:sizeof(r_sc) atIndex:0];
-            [encoder setBuffer:linear->staging offset:off_shortcut atIndex:3];
-            [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (has_shortcut) {
+                M5RmsShape r_sc = {(uint32_t)hidden, (uint32_t)count, m->shortcut_norm_off, m->eps};
+                [encoder setBytes:&r_sc length:sizeof(r_sc) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_shortcut atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             staging_barrier(linear, encoder);
         }
 
-        // 4. Route MXFP4 MoE BEFORE KV cache mutates!
-        if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
-            !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
-            [encoder endEncoding];
-            report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
-            return false;
-        }
-        staging_barrier(linear, encoder);
-
         M5MoeShape ms = {m->experts, m->top_k, m->latent, m->moe_inter,
-                         (uint32_t)count, m->router_bias_off, 1u, 0u,
+                         (uint32_t)count, m->router_bias_off, 1u, m->router_bias_logit,
                          m->routed_scale, m->clamp_scale};
-        {
+        // 4. Route MXFP4 MoE BEFORE KV cache mutates (when shortcut_moe)!
+        if (has_shortcut) {
+            if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
+                !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
+
             [encoder setComputePipelineState:p->moe_select];
             [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
             [encoder setBuffer:linear->staging offset:off_moe_logits atIndex:1];
@@ -1772,7 +1783,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
         }
-        {
+        if (has_shortcut) {
             id<MTLComputePipelineState> w1p = p->mxfp4_moe_w1_act;
             size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
             [encoder setComputePipelineState:w1p];
@@ -1825,7 +1836,7 @@ bool emlx_mistral5_mtp_step(void *handle,
                 }
             }
         }
-        {
+        if (has_shortcut) {
             [encoder setComputePipelineState:p->mxfp4_moe_w2_combine];
             [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
             [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
@@ -1867,7 +1878,7 @@ bool emlx_mistral5_mtp_step(void *handle,
             staging_barrier(linear, encoder);
         }
 
-        // 7. Concurrently run MQA FlashAttention AND routed_expert_norm!
+        // 7. Concurrently run MQA FlashAttention (+ routed_expert_norm if shortcut_moe)!
         {
             [encoder setComputePipelineState:p->mqa_flash];
             [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
@@ -1880,21 +1891,23 @@ bool emlx_mistral5_mtp_step(void *handle,
             [encoder dispatchThreadgroups:MTLSizeMake(m->heads, count, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
-            [encoder setComputePipelineState:p->rms_norm];
-            [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
-            [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
-            [encoder setBuffer:auxBuf offset:0 atIndex:2];
-            [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
-            [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
-            [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (has_shortcut) {
+                M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
+                [encoder setComputePipelineState:p->rms_norm];
+                [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
+                [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
+                [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             staging_barrier(linear, encoder);
         }
 
-        // 8. Concurrently run o_proj AND moe_up!
+        // 8. Run o_proj (+ moe_up if shortcut_moe)!
         if (!m5_encode_q8(linear, p, encoder, &m->o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f) ||
-            !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
+            (has_shortcut && !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f))) {
             [encoder endEncoding];
             report(error, capacity, @"Mistral 5 MTP o_proj/moe_up must be packed");
             return false;
@@ -1917,7 +1930,7 @@ bool emlx_mistral5_mtp_step(void *handle,
             staging_barrier(linear, encoder);
         }
 
-        // 10. ffn_in = rms_norm(x, post_attention_layernorm) -> shared_w1 (clamped sq ReLU) -> shared_w2
+        // 10. ffn_in = rms_norm(x, post_attention_layernorm) -> shared_experts (+ sequential routed MoE if !has_shortcut)
         {
             M5RmsShape rp = {(uint32_t)hidden, (uint32_t)count, m->post_norm_off, m->eps};
             [encoder setComputePipelineState:p->rms_norm_out];
@@ -1931,18 +1944,91 @@ bool emlx_mistral5_mtp_step(void *handle,
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             staging_barrier(linear, encoder);
         }
-        if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
-            [encoder endEncoding];
-            report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
-            return false;
+        if (!has_shortcut) {
+            if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_ffn_in, off_moe_logits, off_stop, count) ||
+                !m5_encode_q8(linear, p, encoder, &m->moe_down, off_ffn_in, off_moe_latent, off_stop, count, 0.0f) ||
+                !m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP sequential MoE/shared must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
+            [encoder setComputePipelineState:p->moe_select];
+            [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+            [encoder setBuffer:linear->staging offset:off_moe_logits atIndex:1];
+            [encoder setBuffer:auxBuf offset:0 atIndex:2];
+            [encoder setBuffer:tblBuf offset:0 atIndex:3];
+            [encoder setBuffer:linear->staging offset:off_ids atIndex:4];
+            [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:5];
+            [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:6];
+            [encoder setBuffer:linear->staging offset:off_status atIndex:7];
+            [encoder setBuffer:linear->staging offset:off_stop atIndex:8];
+            [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
+            {
+                id<MTLComputePipelineState> w1p = p->mxfp4_moe_w1_act;
+                size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+                [encoder setComputePipelineState:w1p];
+                [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
+                [encoder setBuffer:linear->staging offset:off_moe_latent atIndex:2];
+                [encoder setBuffer:linear->staging offset:off_moe_hidden atIndex:3];
+                [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                [encoder dispatchThreads:MTLSizeMake((size_t)(m->moe_inter / 4) * SimdWidth, slots, 1)
+                   threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+            }
+            staging_barrier(linear, encoder);
+            {
+                [encoder setComputePipelineState:p->mxfp4_moe_w2_combine];
+                [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
+                [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
+                [encoder setBuffer:linear->staging offset:off_moe_hidden atIndex:3];
+                [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:4];
+                [encoder setBuffer:linear->staging offset:off_invalid atIndex:5];
+                [encoder setBuffer:linear->staging offset:off_stop atIndex:6];
+                [encoder dispatchThreadgroups:MTLSizeMake(m->latent, count, 1)
+                        threadsPerThreadgroup:MTLSizeMake((size_t)m->top_k * SimdWidth, 1, 1)];
+            }
+            staging_barrier(linear, encoder);
+            {
+                M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
+                [encoder setComputePipelineState:p->rms_norm];
+                [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
+                [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
+                [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            staging_barrier(linear, encoder);
+            if (!m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP moe_up must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
+        } else {
+            if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
+            if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
+                [encoder endEncoding];
+                report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
+                return false;
+            }
+            staging_barrier(linear, encoder);
         }
-        staging_barrier(linear, encoder);
-        if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
-            [encoder endEncoding];
-            report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
-            return false;
-        }
-        staging_barrier(linear, encoder);
 
         // 11. x += ffn_out + routed_out -> h_out = rms_norm(x, mtp.norm) -> optional lm_head greedy
         {
@@ -2353,7 +2439,8 @@ bool emlx_mistral5_mtp_chain(void *handle,
             }
             staging_barrier(linear, encoder);
 
-            // 3. Concurrently compute attn_in and shortcut
+            bool has_shortcut = (m->shortcut_norm_off != UINT32_MAX);
+            // 3. Compute attn_in (+ shortcut if shortcut_moe)
             {
                 M5RmsShape r_in = {(uint32_t)hidden, (uint32_t)count, m->input_norm_off, m->eps};
                 [encoder setComputePipelineState:p->rms_norm_out];
@@ -2366,27 +2453,29 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                M5RmsShape r_sc = {(uint32_t)hidden, (uint32_t)count, m->shortcut_norm_off, m->eps};
-                [encoder setBytes:&r_sc length:sizeof(r_sc) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_shortcut atIndex:3];
-                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (has_shortcut) {
+                    M5RmsShape r_sc = {(uint32_t)hidden, (uint32_t)count, m->shortcut_norm_off, m->eps};
+                    [encoder setBytes:&r_sc length:sizeof(r_sc) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_shortcut atIndex:3];
+                    [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 staging_barrier(linear, encoder);
             }
 
-            // 4. Route MXFP4 MoE BEFORE KV mutates!
-            if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
-                !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
-                return false;
-            }
-            staging_barrier(linear, encoder);
-
             M5MoeShape ms = {m->experts, m->top_k, m->latent, m->moe_inter,
-                             (uint32_t)count, m->router_bias_off, (uint32_t)(step + 1u), 0u,
+                             (uint32_t)count, m->router_bias_off, (uint32_t)(step + 1u), m->router_bias_logit,
                              m->routed_scale, m->clamp_scale};
-            {
+            // 4. Route MXFP4 MoE BEFORE KV mutates (when shortcut_moe)!
+            if (has_shortcut) {
+                if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_shortcut, off_moe_logits, off_stop, count) ||
+                    !m5_encode_q8(linear, p, encoder, &m->moe_down, off_shortcut, off_moe_latent, off_stop, count, 0.0f)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP MoE gate/down must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+
                 [encoder setComputePipelineState:p->moe_select];
                 [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                 [encoder setBuffer:linear->staging offset:off_moe_logits atIndex:1];
@@ -2436,7 +2525,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             }
-            {
+            if (has_shortcut) {
                 id<MTLComputePipelineState> w1p = p->mxfp4_moe_w1_act;
                 size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
                 [encoder setComputePipelineState:w1p];
@@ -2489,7 +2578,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                     }
                 }
             }
-            {
+            if (has_shortcut) {
                 [encoder setComputePipelineState:p->mxfp4_moe_w2_combine];
                 [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
                 [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
@@ -2531,7 +2620,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 staging_barrier(linear, encoder);
             }
 
-            // 7. MQA FlashAttention + routed_expert_norm
+            // 7. MQA FlashAttention (+ routed_expert_norm if shortcut_moe)
             {
                 [encoder setComputePipelineState:p->mqa_flash];
                 [encoder setBytes:&ms_q length:sizeof(ms_q) atIndex:0];
@@ -2544,21 +2633,23 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 [encoder dispatchThreadgroups:MTLSizeMake(m->heads, count, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
-                [encoder setComputePipelineState:p->rms_norm];
-                [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
-                [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
-                [encoder setBuffer:auxBuf offset:0 atIndex:2];
-                [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
-                [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
-                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (has_shortcut) {
+                    M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
+                    [encoder setComputePipelineState:p->rms_norm];
+                    [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
+                    [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                    [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 staging_barrier(linear, encoder);
             }
 
-            // 8. o_proj + moe_up
+            // 8. o_proj (+ moe_up if shortcut_moe)
             if (!m5_encode_q8(linear, p, encoder, &m->o_proj, off_mixed, off_attn_out, off_stop, count, 0.0f) ||
-                !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
+                (has_shortcut && !m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f))) {
                 [encoder endEncoding];
                 report(error, capacity, @"Mistral 5 MTP o_proj/moe_up must be packed");
                 return false;
@@ -2581,7 +2672,7 @@ bool emlx_mistral5_mtp_chain(void *handle,
                 staging_barrier(linear, encoder);
             }
 
-            // 10. post_attention_layernorm -> shared_w1 -> shared_w2
+            // 10. post_attention_layernorm -> shared_experts (+ sequential routed MoE if !has_shortcut)
             {
                 M5RmsShape rp = {(uint32_t)hidden, (uint32_t)count, m->post_norm_off, m->eps};
                 [encoder setComputePipelineState:p->rms_norm_out];
@@ -2595,18 +2686,91 @@ bool emlx_mistral5_mtp_chain(void *handle,
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 staging_barrier(linear, encoder);
             }
-            if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
-                return false;
+            if (!has_shortcut) {
+                if (!m5_encode_bf16(linear, p, encoder, &m->moe_gate, off_ffn_in, off_moe_logits, off_stop, count) ||
+                    !m5_encode_q8(linear, p, encoder, &m->moe_down, off_ffn_in, off_moe_latent, off_stop, count, 0.0f) ||
+                    !m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP sequential MoE/shared must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+                [encoder setComputePipelineState:p->moe_select];
+                [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+                [encoder setBuffer:linear->staging offset:off_moe_logits atIndex:1];
+                [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                [encoder setBuffer:tblBuf offset:0 atIndex:3];
+                [encoder setBuffer:linear->staging offset:ids_off atIndex:4];
+                [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:5];
+                [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:6];
+                [encoder setBuffer:linear->staging offset:st_off atIndex:7];
+                [encoder setBuffer:linear->staging offset:off_stop atIndex:8];
+                [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+                {
+                    id<MTLComputePipelineState> w1p = p->mxfp4_moe_w1_act;
+                    size_t threads = w1p.maxTotalThreadsPerThreadgroup >= 128 ? 128 : SimdWidth;
+                    [encoder setComputePipelineState:w1p];
+                    [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
+                    [encoder setBuffer:linear->staging offset:off_moe_latent atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_moe_hidden atIndex:3];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                    [encoder dispatchThreads:MTLSizeMake((size_t)(m->moe_inter / 4) * SimdWidth, slots, 1)
+                       threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+                }
+                staging_barrier(linear, encoder);
+                {
+                    [encoder setComputePipelineState:p->mxfp4_moe_w2_combine];
+                    [encoder setBytes:&ms length:sizeof(ms) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_moe_sel atIndex:1];
+                    [encoder setBuffer:linear->staging offset:off_moe_wt atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_moe_hidden atIndex:3];
+                    [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:4];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:5];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:6];
+                    [encoder dispatchThreadgroups:MTLSizeMake(m->latent, count, 1)
+                            threadsPerThreadgroup:MTLSizeMake((size_t)m->top_k * SimdWidth, 1, 1)];
+                }
+                staging_barrier(linear, encoder);
+                {
+                    M5RmsShape rs = {m->latent, (uint32_t)count, m->routed_norm_off, m->eps};
+                    [encoder setComputePipelineState:p->rms_norm];
+                    [encoder setBytes:&rs length:sizeof(rs) atIndex:0];
+                    [encoder setBuffer:linear->staging offset:off_moe_mix atIndex:1];
+                    [encoder setBuffer:auxBuf offset:0 atIndex:2];
+                    [encoder setBuffer:linear->staging offset:off_invalid atIndex:3];
+                    [encoder setBuffer:linear->staging offset:off_stop atIndex:4];
+                    [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                staging_barrier(linear, encoder);
+                if (!m5_encode_q8(linear, p, encoder, &m->moe_up, off_moe_mix, off_routed_out, off_stop, count, 0.0f)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP moe_up must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+            } else {
+                if (!m5_encode_q8(linear, p, encoder, &m->shared_w1, off_ffn_in, off_dense_h, off_stop, count, m->clamp_scale)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP shared_experts.w1 must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
+                if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
+                    [encoder endEncoding];
+                    report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
+                    return false;
+                }
+                staging_barrier(linear, encoder);
             }
-            staging_barrier(linear, encoder);
-            if (!m5_encode_q8(linear, p, encoder, &m->shared_w2, off_dense_h, off_ffn_out, off_stop, count, 0.0f)) {
-                [encoder endEncoding];
-                report(error, capacity, @"Mistral 5 MTP shared_experts.w2 must be packed");
-                return false;
-            }
-            staging_barrier(linear, encoder);
 
             // 11. x += ffn_out + routed_out -> h_out = rms_norm(x, mtp.norm) -> greedy lm_head
             {
@@ -3285,7 +3449,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     return false;
                 }
                 M5MoeShape ms = {cfg->experts, cfg->top_k, cfg->latent, cfg->moe_inter,
-                                 m, L->router_bias_off, 0u, 0u, cfg->routed_scale, cfg->clamp_scale};
+                                 m, L->router_bias_off, 0u, cfg->router_bias_logit, cfg->routed_scale, cfg->clamp_scale};
                 [enc setComputePipelineState:a->pso_moe_select];
                 [enc setBytes:&ms length:sizeof(ms) atIndex:0];
                 [enc setBuffer:a->y_f32 offset:0 atIndex:1];
@@ -3334,7 +3498,8 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     cfg->linear_heads, cfg->dk, cfg->dv, cfg->steps, cfg->kernel_size,
                     cfg->channels, (uint32_t)packed_stride, m, 0u,
                     L->conv_off, L->a_log_off, L->dt_bias_off, L->o_norm_off,
-                    cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps, 0u
+                    cfg->linear_heads * cfg->dv * cfg->dk, cfg->eps, 0u,
+                    cfg->decay_lower_bound
                 };
                 [enc setComputePipelineState:p->gdp_conv];
                 [enc setBytes:&gs length:sizeof(gs) atIndex:0];
@@ -3434,7 +3599,7 @@ bool emlx_m5_prefill_layer_pre(void *handle, const M5RunConfig *cfg, const M5Lay
                     }
                 }
 
-                if (cfg->kv_fp16 && cfg->heads == 16u && cfg->dim == 256u &&
+                if (cfg->kv_fp16 && (cfg->heads % 8u == 0u) && cfg->heads > 0u && cfg->dim == 256u &&
                     !slab_sparse && a->pso_mqa_repack_q && a->pso_mqa_dense_nax) {
                     // Dense prefix (<= 2048): 8-Q-head x 8-token hardware Metal 4.1 NAX FlashAttention (64x KV reuse!)
                     uint32_t q_blocks = (m + 7u) / 8u;
@@ -3674,9 +3839,9 @@ bool emlx_m5_prefill_layer_moe(void *handle, const M5RunConfig *cfg, const M5Lay
                 [enc dispatchThreadgroups:MTLSizeMake(wv->total_slots, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                bool moe_u2 = (cfg->expert_bits == 2u);
+                bool moe_u2 = (L->expert_mxfp4 == 0u && cfg->expert_bits == 2u);
                 M5PrefillMoeParams mp = {(uint32_t)latent, (uint32_t)moe_inter,
-                                         wv->num_tiles, cfg->top_k, cfg->clamp_scale, {0, 0, 0}};
+                                         wv->num_tiles, cfg->top_k, cfg->clamp_scale, {L->expert_mxfp4, 0, 0}};
                 id<MTLComputePipelineState> pso_w1 = moe_u2
                     ? ((wv->max_len <= 16u) ? a->pso_moe_w1_u2_nax_m16 : (wv->max_len <= 32u) ? a->pso_moe_w1_u2_nax_m32 : a->pso_moe_w1_u2_nax)
                     : ((wv->max_len <= 16u) ? a->pso_moe_w1_nax_m16    : (wv->max_len <= 32u) ? a->pso_moe_w1_nax_m32    : a->pso_moe_w1_nax);

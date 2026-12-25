@@ -1827,7 +1827,14 @@ impl Server {
                     let shared_budget = if model_type == "mistral_large5"
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
-                        if low_ram { 4096 << 20 } else { 6144 << 20 }
+                        let wide_m5 = model.text()["hidden_size"].as_u64().unwrap_or(0) > 3072;
+                        if wide_m5 {
+                            20480 << 20
+                        } else if low_ram {
+                            4096 << 20
+                        } else {
+                            6144 << 20
+                        }
                     } else if matches!(model_type.as_str(), "qwen3_5_text" | "qwen3_5")
                         && cfg_for_thread.shared_cache_bytes == (2048 << 20)
                     {
