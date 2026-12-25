@@ -2408,6 +2408,148 @@ kernel void m5_q2_lm_head_topk(constant M5Q2Shape &s [[buffer(0)]],
     }
 }
 
+template <uint B>
+inline void m5_q2_lm_head_topk_batch_run(constant M5Q2Shape &s,
+                                         device const float *x,
+                                         device const uint *w2,
+                                         device const ushort *s2,
+                                         device const ushort *b2,
+                                         device uint *cand_ids,
+                                         threadgroup float (&tg_val)[4][4],
+                                         threadgroup uint (&tg_id)[4][4],
+                                         uint group, uint lane, uint sg) {
+    uint base_row = group * 128u + sg * 32u;
+    if (base_row >= s.rows) return;
+    ulong w64_stride = s.cols >> 5;
+    ulong p_stride = s.cols >> 6;
+    ulong x4_stride = s.cols >> 2;
+    auto w64 = reinterpret_cast<device const uint2 *>(w2);
+    auto x4 = reinterpret_cast<device const float4 *>(x);
+    uint lg = lane >> 1;
+
+    float best_val[B];
+    uint best_id[B];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < B; ++b) {
+        best_val[b] = -INFINITY;
+        best_id[b] = base_row;
+    }
+
+    // 1 weight row x B batches keeps live registers <= 36 (zero register spill!)
+    // while still reading the 240 MiB 2-bit lm_head shadow exactly ONCE for all B sequences.
+    for (uint q = 0u; q < 32u; ++q) {
+        uint row = base_row + q;
+        auto w0 = w64 + ulong(row) * w64_stride;
+        auto sr0 = s2 + ulong(row) * p_stride;
+        auto br0 = b2 + ulong(row) * p_stride;
+
+        float acc[B] = {};
+        uint col_end = s.cols & ~1023u;
+        for (uint col = 0u; col < col_end; col += 1024u) {
+            uint wi = (col >> 5) + lane;
+            uint gi = (col >> 6) + lg;
+            uint2 p0 = w0[wi];
+            float sc0 = unpack_bf16_1(sr0[gi]);
+            float bi0 = unpack_bf16_1(br0[gi]);
+
+            #pragma clang loop unroll(full)
+            for (uint b = 0u; b < B; ++b) {
+                ulong xoff4 = ulong(b) * x4_stride + (col >> 2) + lane * 8u;
+                float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
+                float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
+                float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
+                         + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
+                         + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
+                         + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+                float d0 = m5_dot_q2_16(p0.x, x0, x1, x2, x3) + m5_dot_q2_16(p0.y, x4v, x5, x6, x7);
+                acc[b] = fma(d0, sc0, fma(sx, bi0, acc[b]));
+            }
+        }
+        if ((s.cols & 512u) != 0u && lane < 16u) {
+            uint col = col_end;
+            uint wi = (col >> 5) + lane;
+            uint gi = (col >> 6) + lg;
+            uint2 p0 = w0[wi];
+            float sc0 = unpack_bf16_1(sr0[gi]);
+            float bi0 = unpack_bf16_1(br0[gi]);
+
+            #pragma clang loop unroll(full)
+            for (uint b = 0u; b < B; ++b) {
+                ulong xoff4 = ulong(b) * x4_stride + (col >> 2) + lane * 8u;
+                float4 x0 = x4[xoff4 + 0u], x1 = x4[xoff4 + 1u], x2 = x4[xoff4 + 2u], x3 = x4[xoff4 + 3u];
+                float4 x4v = x4[xoff4 + 4u], x5 = x4[xoff4 + 5u], x6 = x4[xoff4 + 6u], x7 = x4[xoff4 + 7u];
+                float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w))
+                         + ((x2.x + x2.y) + (x2.z + x2.w)) + ((x3.x + x3.y) + (x3.z + x3.w))
+                         + ((x4v.x + x4v.y) + (x4v.z + x4v.w)) + ((x5.x + x5.y) + (x5.z + x5.w))
+                         + ((x6.x + x6.y) + (x6.z + x6.w)) + ((x7.x + x7.y) + (x7.z + x7.w));
+                float d0 = m5_dot_q2_16(p0.x, x0, x1, x2, x3) + m5_dot_q2_16(p0.y, x4v, x5, x6, x7);
+                acc[b] = fma(d0, sc0, fma(sx, bi0, acc[b]));
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < B; ++b) {
+            float sv = simd_sum(acc[b]);
+            if (lane == 0u && sv > best_val[b]) {
+                best_val[b] = sv;
+                best_id[b] = row;
+            }
+        }
+    }
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < B; ++b) {
+            tg_val[b][sg] = best_val[b];
+            tg_id[b][sg] = best_id[b];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < B) {
+        uint b = lane;
+        float bv = tg_val[b][0];
+        uint bi = tg_id[b][0];
+        for (uint k = 1u; k < 4u; ++k) {
+            if (tg_val[b][k] > bv || (tg_val[b][k] == bv && tg_id[b][k] < bi)) {
+                bv = tg_val[b][k];
+                bi = tg_id[b][k];
+            }
+        }
+        cand_ids[ulong(b) * s.cand_count + group] = bi;
+    }
+}
+
+kernel void m5_q2_lm_head_topk_batch(constant M5Q2Shape &s [[buffer(0)]],
+                                     device const float *x [[buffer(1)]],
+                                     device const uint *w2 [[buffer(2)]],
+                                     device const ushort *s2 [[buffer(3)]],
+                                     device const ushort *b2 [[buffer(4)]],
+                                     device uint *cand_ids [[buffer(5)]],
+                                     device const uint *stop [[buffer(6)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (*stop) return;
+    threadgroup float tg_val[4][4];
+    threadgroup uint tg_id[4][4];
+    if (PairTile == 4) m5_q2_lm_head_topk_batch_run<4>(s, x, w2, s2, b2, cand_ids, tg_val, tg_id, group, lane, sg);
+    else if (PairTile == 3) m5_q2_lm_head_topk_batch_run<3>(s, x, w2, s2, b2, cand_ids, tg_val, tg_id, group, lane, sg);
+    else if (PairTile == 2) m5_q2_lm_head_topk_batch_run<2>(s, x, w2, s2, b2, cand_ids, tg_val, tg_id, group, lane, sg);
+    else m5_q2_lm_head_topk_batch_run<1>(s, x, w2, s2, b2, cand_ids, tg_val, tg_id, group, lane, sg);
+}
+
+struct M5GatherShape {
+    uint hidden, count;
+    uint rows[8];
+};
+
+kernel void m5_gather_rows(constant M5GatherShape &s [[buffer(0)]],
+                           device const float *src [[buffer(1)]],
+                           device float *dst [[buffer(2)]],
+                           device const uint *stop [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    if (*stop || gid.x >= s.hidden || gid.y >= s.count) return;
+    dst[ulong(gid.y) * s.hidden + gid.x] = src[ulong(s.rows[gid.y]) * s.hidden + gid.x];
+}
+
 // Stage 2: Exact 8-bit lm_head rescore of the 2,048 candidates (~15 us) -> 256 Winners.
 // Grid: (cand_count / 8, 1, 1), TG: (256, 1, 1) (8 SIMDs, 1 candidate per SIMD).
 kernel void m5_q8_rescore_tiles(constant M5Q2Shape &s [[buffer(0)]],
